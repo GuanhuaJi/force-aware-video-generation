@@ -1,6 +1,6 @@
 # Force-Aware Video Generation
 
-Pipeline for analyzing manipulation videos: object localization, video segmentation, gripper detection, and 3D point tracking.
+Pipeline for analyzing manipulation videos: extracts gripper trajectory, contact forces, and audio loudness from RGB-D video, all in the robot base frame.
 
 ## Pipeline Steps
 
@@ -12,6 +12,12 @@ Pipeline for analyzing manipulation videos: object localization, video segmentat
 | 4 | `sam2` | server :8767 | SAM2 video segmentation for object A and object B (point prompt) |
 | 5 | `gripper` | subprocess | Detect gripper bounding box + SAM2 segmentation (box prompt) |
 | 6 | `tapip3d` | subprocess | 3D point tracking within masked regions using TAPIP3D |
+| 7 | `calibrate` | subprocess | Align TAPIP3D depth estimates with ground-truth depth sensor data |
+| 8 | `gripper_pose` | subprocess | AprilTag camera-to-base calibration + gripper 6DoF trajectory extraction |
+| 9 | `contact` | subprocess | Detect per-frame contact between object A and object B (normals + centers) |
+| 10 | `base_transform` | subprocess | Transform gripper trajectory and contact normals from camera frame to robot base frame |
+| 11 | `loudness` | local | Per-frame LUFS audio loudness analysis |
+| 12 | `assemble_pkl` | local | Assemble trajectory, contact forces, and loudness into a single `pipeline_outputs.pkl` |
 
 ## Setup
 
@@ -21,7 +27,7 @@ The following conda environments are required:
 
 | Environment | Used by |
 |-------------|---------|
-| `base` | pipeline.py |
+| `base` | pipeline.py, calibrate_depth.py, detect_contact.py, transform_to_base.py, analyze_loudness.py |
 | `molmopoint` | molmopoint_server.py |
 | `sam-audio` | sam_audio_server.py |
 | `sam2` | sam2_server.py |
@@ -63,7 +69,7 @@ python pipeline.py \
 
 The capture folder must contain:
 - `video.mp4` - input video
-- `depth.npy` - depth data
+- `depth.npy` - depth data from depth sensor
 - `april_tag_image.png` - AprilTag calibration image
 
 ### 3. Resume from a specific step
@@ -90,19 +96,68 @@ Skipped steps load results from the previous `pipeline_result.json`.
 
 All outputs are saved in the capture folder:
 
-| File | Description |
-|------|-------------|
-| `first_frame.png` | First frame of the video |
-| `points_overlay.png` | First frame with object A (red) and B (blue) points |
-| `gripper_overlay.png` | First frame with gripper bounding boxes (green) |
-| `mask_a.npz` | Object A video mask (bool, [N,1,H,W]) |
-| `mask_b.npz` | Object B video mask |
-| `mask_gripper.npz` | Gripper video mask |
-| `mask_a_overlay.mp4` | Object A mask overlaid on video |
-| `mask_b_overlay.mp4` | Object B mask overlaid on video |
-| `mask_gripper_overlay.mp4` | Gripper mask overlaid on video |
-| `tracking_result.npz` | TAPIP3D 3D point tracking result |
-| `pipeline_result.json` | All results + timings |
+```
+capture_folder/
+  pipeline_result.json          # All paths + timings
+  pipeline_outputs.pkl          # Final PKL (trajectory + forces + loudness)
+  T_robot_camera.json           # Camera-to-base transform from AprilTag
+  overlays/
+    first_frame.png             # First frame of the video
+    points.png                  # Object A (red) + B (blue) points
+    gripper.png                 # Gripper bounding boxes (green)
+    depth_calibration.png       # Depth calibration visualization
+    gripper_trajectory.png      # Gripper trajectory (camera frame)
+    gripper_pose.mp4            # Gripper pose overlay on video
+    gripper_base_3d.png         # 3D trajectory + force vectors (base frame)
+    gripper_base_top.png        # Top view (XY)
+    gripper_base_front.png      # Front view (XZ)
+    gripper_base_side.png       # Side view (YZ)
+    contact.mp4                 # Contact detection overlay on video
+    loudness.png                # LUFS + linearized loudness plot
+  masks/
+    object_a.npz                # Object A video mask (bool, [N,1,H,W])
+    object_b.npz                # Object B video mask
+    gripper.npz                 # Gripper video mask
+  tracking/
+    result.npz                  # TAPIP3D raw 3D tracking
+    calibrated_result.npz       # Depth-calibrated tracking
+    gripper_trajectory.npz      # Gripper trajectory (camera frame)
+    gripper_trajectory_base.npz # Gripper trajectory (base frame)
+    contact.npz                 # Per-frame contact detection results
+  audio/
+    loudness.npz                # Per-frame LUFS + linearized loudness
+```
+
+### PKL format (`pipeline_outputs.pkl`)
+
+The final PKL contains per-frame trajectory, contact forces, and audio loudness:
+
+```python
+{
+    "fps": 24.1,                  # Video frame rate
+    "frame_step": 6,              # Subsample factor
+    "num_frames": 25,             # Number of tracking frames
+    "frames": [
+        {
+            "frame_index": 0,
+            "time_sec": 0.0,
+            "pose_matrix_4x4_base_rel_to_frame0": np.array((4,4)),  # Gripper pose in base frame
+            "raw_forces_before_gating": [                            # Empty list if no contact
+                {
+                    "center_xyz_base": np.array((3,)),     # Contact center (base frame)
+                    "direction_xyz_base": np.array((3,)),   # Contact normal (base frame)
+                    "num_pairs": 60,                        # Number of contacting point pairs
+                    "mean_pair_distance_m": 0.003,          # Mean distance of close pairs
+                    "importance_score": 12000.0,             # num_pairs * 200
+                }
+            ],
+            "original_audio_lufs": -48.3,                  # LUFS loudness
+            "original_audio_linear_loudness": 4.5,          # Linearized loudness
+        },
+        ...
+    ]
+}
+```
 
 ## Servers
 
@@ -118,7 +173,7 @@ Each server loads its model once and stays running for repeated queries.
 
 ```
 force-aware-video-generation/
-  pipeline.py              # Main pipeline
+  pipeline.py              # Main pipeline (12 steps)
   start_servers.sh         # Launch all servers
   molmopoint_server.py     # MolmoPoint server (:8765)
   molmopoint_client.py     # MolmoPoint standalone client
@@ -127,6 +182,11 @@ force-aware-video-generation/
   sam2_server.py           # SAM2 server (:8767)
   detect_gripper.py        # Gripper detection (subprocess)
   run_tapip3d.py           # TAPIP3D tracking (subprocess)
-  apriltag_board_pose.py   # AprilTag calibration
+  calibrate_depth.py       # Depth calibration
+  apriltag_board_pose.py   # AprilTag camera-to-base calibration
+  extract_gripper_trajectory.py  # Gripper 6DoF trajectory extraction
+  detect_contact.py        # Contact detection between objects
+  transform_to_base.py     # Camera-to-base frame transform
+  analyze_loudness.py      # Audio loudness analysis
   third_party/             # Symlinks to external repos
 ```

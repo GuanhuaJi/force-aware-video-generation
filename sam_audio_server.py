@@ -4,8 +4,8 @@
 Loads the model once and serves POST /separate with JSON body:
 {
     "video_path": <abs path to .mp4>,
-    "mask_path":  <abs path to .npy, bool tensor [N, 1, H, W], or "" for no mask>,
-    "description": <str, optional text prompt>,
+    "mask_path":  <abs path to .npz, bool [N, 1, H, W], or "" for no mask>,
+    "description": <str, text prompt>,
     "output_dir":  <abs path, where to write .wav files>
 }
 
@@ -15,9 +15,6 @@ Returns:
     "residual_path": <abs path to separated residual .wav>,
     "sample_rate":   48000
 }
-
-Run with the `sam-audio` conda env active. Stays running; client hits
-http://127.0.0.1:8766/separate.
 """
 
 import json
@@ -30,7 +27,6 @@ import numpy as np
 import torch
 import torchaudio
 from torchcodec.decoders import VideoDecoder
-
 from sam_audio import SAMAudio, SAMAudioProcessor
 
 CHECKPOINT = os.environ.get("SAM_AUDIO_MODEL", "facebook/sam-audio-large")
@@ -61,53 +57,48 @@ def load_model():
 
 def separate(model, processor, device, video_path, mask_path, description, output_dir):
     log(f"request: video={video_path}, mask={mask_path or '(none)'}, desc='{description}'")
-
-    # Load video frames: (N, C, H, W)
     t0 = time.time()
-    log("decoding video ...")
+
+    # Load video (same as official example)
     decoder = VideoDecoder(video_path)
     frames = decoder[:]
-    log(f"video decoded: {frames.shape}, {time.time() - t0:.1f}s")
+    log(f"video: {frames.shape}, {time.time() - t0:.1f}s")
 
-    # Load mask: bool array [N, 1, H, W]. Empty path = no mask = keep entire video.
+    # Build inputs
     if mask_path:
+        # Load mask and apply (visual prompting)
         if mask_path.endswith(".npz"):
             mask = torch.from_numpy(np.load(mask_path)["mask"])
         else:
             mask = torch.from_numpy(np.load(mask_path))
-        log(f"mask loaded from {mask_path}, shape={mask.shape}")
+        log(f"mask: {mask.shape}")
+        masked_videos = processor.mask_videos([frames], [mask])
+        inputs = processor(
+            audios=[video_path],
+            descriptions=[description or ""],
+            masked_videos=masked_videos,
+        ).to(device)
     else:
-        n, _, h, w = frames.shape
-        mask = torch.zeros(n, 1, h, w, dtype=torch.bool)
-        log(f"no mask provided, using full video ({n} frames)")
+        # Text-only prompting
+        inputs = processor(
+            audios=[video_path],
+            descriptions=[description or ""],
+        ).to(device)
+    log(f"inputs ready, {time.time() - t0:.1f}s")
 
-    # Apply mask to video
-    log("applying mask & building inputs ...")
-    masked_videos = processor.mask_videos([frames], [mask])
-
-    # Build inputs
-    inputs = processor(
-        audios=[video_path],
-        descriptions=[description or ""],
-        masked_videos=masked_videos,
-    ).to(device)
-    log("inputs ready, running separation ...")
-
-    # Inference
+    # Inference (same as official example)
     t1 = time.time()
     with torch.inference_mode():
         result = model.separate(inputs)
     log(f"separation done in {time.time() - t1:.1f}s")
 
-    # Save outputs
+    # Save (same as official example)
     sample_rate = processor.audio_sampling_rate
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
-
     stem = Path(video_path).stem
     target_path = str(out / f"{stem}_target.wav")
     residual_path = str(out / f"{stem}_residual.wav")
-
     torchaudio.save(target_path, result.target[0].cpu().unsqueeze(0), sample_rate)
     torchaudio.save(residual_path, result.residual[0].cpu().unsqueeze(0), sample_rate)
     log(f"saved: {target_path}, {residual_path} (total {time.time() - t0:.1f}s)")
@@ -142,6 +133,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
         except Exception as e:
             log(f"error: {e}")
+            import traceback; traceback.print_exc()
             resp = json.dumps({"error": str(e)}).encode()
             self.send_response(500)
         self.send_header("Content-Type", "application/json")
@@ -173,13 +165,8 @@ Terminal 1 (start server, keep it running):
 
 Wait for: [sam-audio] ready on http://127.0.0.1:8766
 
-Terminal 2 (client):
+Terminal 2 (client, or via pipeline):
     python /workspace/force-aware-video-generation/sam_audio_client.py \
         /path/to/video.mp4 \
-        /path/to/mask.npy \
-        --description "the person speaking" \
-        --output-dir /path/to/output/
-
-mask.npy should be a bool numpy array of shape [N, 1, H, W] where N = number of frames.
-mask=True means "mask out this region", mask=False means "keep this region".
+        --description "the person speaking"
 """

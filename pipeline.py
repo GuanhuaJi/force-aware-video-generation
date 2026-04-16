@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import json
+import pickle
 import subprocess
 import time
 import urllib.request
@@ -157,7 +158,9 @@ def call_sam_audio(video_path, description, mask_path="", output_dir=""):
     return result
 
 
-STEPS = ["extract_frame", "molmopoint", "overlay", "sam2", "gripper", "tapip3d"]
+STEPS = ["extract_frame", "molmopoint", "overlay", "sam2", "gripper", "tapip3d",
+         "calibrate", "gripper_pose", "contact", "base_transform", "loudness",
+         "assemble_pkl"]
 
 
 def main():
@@ -187,12 +190,19 @@ def main():
         prev = json.loads(Path(result_path).read_text())
         log(f"loaded previous results from {result_path}")
 
+    # Output subdirectories
+    overlays_dir = capture_dir / "overlays"
+    masks_dir = capture_dir / "masks"
+    tracking_dir = capture_dir / "tracking"
+    for d in [overlays_dir, masks_dir, tracking_dir]:
+        d.mkdir(exist_ok=True)
+
     # Paths
-    first_frame = str(capture_dir / "first_frame.png")
-    overlay_path = str(capture_dir / "points_overlay.png")
-    mask_a_path = str(capture_dir / "mask_a.npz")
-    mask_b_path = str(capture_dir / "mask_b.npz")
-    mask_gripper_path = str(capture_dir / "mask_gripper.npz")
+    first_frame = str(overlays_dir / "first_frame.png")
+    overlay_path = str(overlays_dir / "points.png")
+    mask_a_path = str(masks_dir / "object_a.npz")
+    mask_b_path = str(masks_dir / "object_b.npz")
+    mask_gripper_path = str(masks_dir / "gripper.npz")
 
     # --- Step 1: Extract first frame ---
     t0 = time.time()
@@ -257,7 +267,7 @@ def main():
             log(f"  gripper box: {gripper_box} (score={gripper_scores[0]:.3f})")
 
             # Draw gripper bounding box overlay
-            gripper_overlay_path = str(capture_dir / "gripper_overlay.png")
+            gripper_overlay_path = str(overlays_dir / "gripper.png")
             img = Image.open(first_frame).convert("RGBA")
             overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
             draw = ImageDraw.Draw(overlay)
@@ -285,7 +295,7 @@ def main():
 
     # --- Step 6: TAPIP3D point tracking ---
     t0 = time.time()
-    tracking_path = str(capture_dir / "tracking_result.npz")
+    tracking_path = str(tracking_dir / "result.npz")
     if start <= STEPS.index("tapip3d"):
         # Collect all available mask paths
         mask_paths_for_tracking = [p for p in [mask_a_path, mask_b_path, mask_gripper_path] if p]
@@ -307,6 +317,241 @@ def main():
         log("step 6: skipped (tapip3d)")
     timings["tapip3d"] = time.time() - t0
 
+    # --- Step 7: Depth calibration ---
+    t0 = time.time()
+    calibrated_path = str(tracking_dir / "calibrated_result.npz")
+    depth_cal_vis = str(overlays_dir / "depth_calibration.png")
+    if start <= STEPS.index("calibrate"):
+        log("step 7: depth calibration")
+        cmd = [
+            "python", str(REPO_DIR / "calibrate_depth.py"),
+            "--result", tracking_path,
+            "--depth-gt", depth_path,
+            "--output", calibrated_path,
+            "--vis-output", depth_cal_vis,
+            "--max-depth", "1.0",
+        ]
+        result_proc = subprocess.run(cmd, text=True)
+        if result_proc.returncode != 0:
+            raise RuntimeError(f"calibrate_depth failed (exit {result_proc.returncode})")
+    else:
+        log("step 7: skipped (calibrate)")
+    timings["calibrate"] = time.time() - t0
+
+    # --- Step 8: AprilTag pose + Gripper trajectory (camera frame) ---
+    t0 = time.time()
+    t_robot_camera_json = str(capture_dir / "T_robot_camera.json")
+    gripper_traj_path = str(tracking_dir / "gripper_trajectory.npz")
+    gripper_traj_vis = str(overlays_dir / "gripper_trajectory.png")
+    if start <= STEPS.index("gripper_pose"):
+        # 8a: AprilTag -> T_robot_camera
+        log("step 8a: AprilTag camera-to-base calibration")
+        cmd = [
+            "python", str(REPO_DIR / "apriltag_board_pose.py"),
+            apriltag_image,
+        ]
+        result_proc = subprocess.run(cmd, capture_output=True, text=True)
+        if result_proc.stderr:
+            for line in result_proc.stderr.strip().split('\n'):
+                print(f"  [apriltag] {line}", flush=True)
+        if result_proc.returncode != 0:
+            raise RuntimeError(f"apriltag_board_pose failed (exit {result_proc.returncode})")
+        # Parse T_robot_camera from stdout (multi-line JSON followed by file paths)
+        # Find the JSON object in stdout
+        stdout = result_proc.stdout
+        json_end = stdout.index('\n}') + 2
+        apriltag_output = json.loads(stdout[:json_end])
+        Path(t_robot_camera_json).write_text(json.dumps(apriltag_output, indent=2))
+        log(f"  T_robot_camera -> {t_robot_camera_json}")
+
+        # 8b: Gripper trajectory (camera frame)
+        log("step 8b: gripper trajectory (camera frame)")
+        gripper_pose_overlay = str(overlays_dir / "gripper_pose.mp4")
+        cmd = [
+            "python", str(REPO_DIR / "extract_gripper_trajectory.py"),
+            "--calibrated", calibrated_path,
+            "--original", tracking_path,
+            "--gripper-mask", mask_gripper_path,
+            "--video", video_path,
+            "--output", gripper_traj_path,
+            "--vis-output", gripper_traj_vis,
+            "--overlay-output", gripper_pose_overlay,
+            "--subsample-factor", str(args.subsample_factor),
+        ]
+        result_proc = subprocess.run(cmd, text=True)
+        if result_proc.returncode != 0:
+            raise RuntimeError(f"extract_gripper_trajectory failed (exit {result_proc.returncode})")
+    else:
+        log("step 8: skipped (gripper_pose)")
+    timings["gripper_pose"] = time.time() - t0
+
+    # --- Step 9: Contact detection ---
+    t0 = time.time()
+    contact_path = str(tracking_dir / "contact.npz")
+    contact_overlay = str(overlays_dir / "contact.mp4")
+    if start <= STEPS.index("contact"):
+        log("step 9: contact detection (A <-> B)")
+        cmd = [
+            "python", str(REPO_DIR / "detect_contact.py"),
+            "--calibrated", calibrated_path,
+            "--mask-a", mask_a_path,
+            "--mask-b", mask_b_path,
+            "--video", video_path,
+            "--output", contact_path,
+            "--overlay-output", contact_overlay,
+            "--subsample-factor", str(args.subsample_factor),
+        ]
+        result_proc = subprocess.run(cmd, text=True)
+        if result_proc.returncode != 0:
+            raise RuntimeError(f"detect_contact failed (exit {result_proc.returncode})")
+    else:
+        log("step 9: skipped (contact)")
+    timings["contact"] = time.time() - t0
+
+    # --- Step 10: Transform trajectory + contact normals to base frame ---
+    t0 = time.time()
+    gripper_base_path = str(tracking_dir / "gripper_trajectory_base.npz")
+    gripper_base_vis = str(overlays_dir / "gripper_base")
+    if start <= STEPS.index("base_transform"):
+        log("step 10: transform to base frame (trajectory + contact normals)")
+        cmd = [
+            "python", str(REPO_DIR / "transform_to_base.py"),
+            "--trajectory", gripper_traj_path,
+            "--contact", contact_path,
+            "--t-robot-camera", t_robot_camera_json,
+            "--output", gripper_base_path,
+            "--vis-output", gripper_base_vis + ".png",
+        ]
+        result_proc = subprocess.run(cmd, text=True)
+        if result_proc.returncode != 0:
+            raise RuntimeError(f"transform_to_base failed (exit {result_proc.returncode})")
+    else:
+        log("step 10: skipped (base_transform)")
+    timings["base_transform"] = time.time() - t0
+
+    # --- Step 11: Loudness analysis ---
+    t0 = time.time()
+    audio_dir = capture_dir / "audio"
+    loudness_path = str(audio_dir / "loudness.npz")
+    loudness_plot = str(overlays_dir / "loudness.png")
+    if start <= STEPS.index("loudness"):
+        audio_dir.mkdir(exist_ok=True)
+        log("step 11: loudness analysis")
+        cmd = [
+            "python", str(REPO_DIR / "analyze_loudness.py"),
+            "--video", video_path,
+            "--output", loudness_path,
+            "--plot", loudness_plot,
+        ]
+        result_proc = subprocess.run(cmd, text=True)
+        if result_proc.returncode != 0:
+            raise RuntimeError(f"analyze_loudness failed (exit {result_proc.returncode})")
+    else:
+        log("step 11: skipped (loudness)")
+    timings["loudness"] = time.time() - t0
+
+    # --- Step 12: Assemble final PKL ---
+    t0 = time.time()
+    pkl_path = str(capture_dir / "pipeline_outputs.pkl")
+    if start <= STEPS.index("assemble_pkl"):
+        log("step 12: assembling final PKL")
+
+        # Load gripper trajectory (base frame)
+        traj_base = np.load(gripper_base_path)
+        rotations = traj_base["rotations"]      # (T, 3, 3)
+        translations = traj_base["translations"]  # (T, 3)
+        T_track = len(rotations)
+
+        # Build 4x4 pose matrices, relative to frame 0
+        poses = np.zeros((T_track, 4, 4), dtype=np.float32)
+        for i in range(T_track):
+            poses[i, :3, :3] = rotations[i]
+            poses[i, :3, 3] = translations[i]
+            poses[i, 3, 3] = 1.0
+        T0_inv = np.linalg.inv(poses[0])
+        poses_rel = np.array([T0_inv @ poses[i] for i in range(T_track)], dtype=np.float32)
+
+        # Load contact data (camera-frame file has pair_counts & mean_distances)
+        contact_data = np.load(str(capture_dir / "tracking" / "contact.npz"))
+        contact_pair_counts = contact_data["contact_pair_counts"]
+        contact_mean_dists = contact_data.get("contact_mean_distances")
+
+        # Contact in base frame
+        c_flags = traj_base["contact_flags"]      # (T,)
+        c_normals = traj_base["contact_normals"]   # (T, 3)
+        c_centers = traj_base["contact_centers"]   # (T, 3)
+
+        # Load loudness and align to tracking frames
+        loud_data = np.load(loudness_path)
+        lufs_all = loud_data["lufs"]        # (N_audio,) at video fps
+        linear_all = loud_data["linear"]    # (N_audio,)
+
+        # Get video fps
+        import av as _av
+        _container = _av.open(video_path)
+        _vstream = _container.streams.video[0]
+        video_fps = float(_vstream.average_rate)
+        video_duration = float(_vstream.duration * _vstream.time_base)
+        _container.close()
+
+        # Map tracking frame -> audio frame (time-based, since video fps != audio fps)
+        subsample = args.subsample_factor
+        audio_fps = float(loud_data["fps"])
+        lufs_aligned = np.full(T_track, np.nan)
+        linear_aligned = np.full(T_track, 1.0)
+        for t in range(T_track):
+            time_sec = t * subsample / video_fps
+            audio_idx = int(round(time_sec * audio_fps))
+            if audio_idx < len(lufs_all):
+                lufs_aligned[t] = lufs_all[audio_idx]
+                linear_aligned[t] = linear_all[audio_idx]
+
+        # Build per-frame dicts
+        frames_list = []
+        for t in range(T_track):
+            frame_dict = {
+                "frame_index": t,
+                "time_sec": float(t * subsample / video_fps),
+                "pose_matrix_4x4_base_rel_to_frame0": poses_rel[t],
+                "raw_forces_before_gating": [],
+                "original_audio_lufs": float(lufs_aligned[t]),
+                "original_audio_linear_loudness": float(linear_aligned[t]),
+            }
+            if c_flags[t]:
+                n_pairs = int(contact_pair_counts[t])
+                mean_dist = float(contact_mean_dists[t]) if contact_mean_dists is not None else 0.0
+                frame_dict["raw_forces_before_gating"] = [{
+                    "center_xyz_base": c_centers[t].astype(np.float64),
+                    "direction_xyz_base": c_normals[t].astype(np.float64),
+                    "num_pairs": n_pairs,
+                    "mean_pair_distance_m": mean_dist,
+                    "importance_score": float(n_pairs * 200.0),
+                }]
+            frames_list.append(frame_dict)
+
+        # Assemble top-level dict
+        pkl_data = {
+            "pose_base_source": gripper_base_path,
+            "force_base_source": str(capture_dir / "tracking" / "contact.npz"),
+            "original_audio_loudness_source": loudness_path,
+            "audio_source_video": video_path,
+            "frame_step": subsample,
+            "fps": video_fps,
+            "audio_source_duration_sec": video_duration,
+            "time_alignment": "uniform_over_audio_source_video_duration",
+            "num_frames": T_track,
+            "loudness_method": "pyloudnorm_integrated_loudness_lufs",
+            "linear_min_lufs": -70.0,
+            "frames": frames_list,
+        }
+
+        with open(pkl_path, "wb") as f:
+            pickle.dump(pkl_data, f)
+        log(f"  PKL saved -> {pkl_path}")
+    else:
+        log("step 12: skipped (assemble_pkl)")
+    timings["assemble_pkl"] = time.time() - t0
+
     # --- Timing summary ---
     total = time.time() - t_pipeline
     log("--- timing summary ---")
@@ -325,7 +570,12 @@ def main():
         "object_a": {"description": args.object_a, "points": points_a, "mask_path": mask_a_path},
         "object_b": {"description": args.object_b, "points": points_b, "mask_path": mask_b_path},
         "gripper": {"box": gripper_box, "score": gripper_scores[0] if gripper_scores else None, "mask_path": mask_gripper_path},
-        "tracking": {"path": tracking_path, "subsample_factor": args.subsample_factor},
+        "tracking": {"path": tracking_path, "calibrated_path": calibrated_path, "subsample_factor": args.subsample_factor},
+        "gripper_trajectory": {"camera_frame": gripper_traj_path, "base_frame": gripper_base_path},
+        "T_robot_camera": t_robot_camera_json,
+        "contact": {"path": contact_path},
+        "loudness": {"path": loudness_path, "plot": loudness_plot},
+        "pipeline_pkl": pkl_path,
         "timings": {k: round(v, 1) for k, v in timings.items()},
         "total_time": round(total, 1),
     }

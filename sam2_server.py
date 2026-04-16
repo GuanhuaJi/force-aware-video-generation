@@ -114,15 +114,21 @@ def segment_video(predictor, device, video_path, points, labels, frame_idx, outp
     file_mb = os.path.getsize(output_path) / 1024 / 1024
     log(f"saved mask -> {output_path} ({file_mb:.1f}MB)")
 
+    # Determine overlay directory (sibling of mask directory)
+    mask_dir = Path(output_path).parent
+    overlay_dir = mask_dir.parent / "overlays"
+    overlay_dir.mkdir(parents=True, exist_ok=True)
+    stem = Path(output_path).stem  # e.g. "object_a"
+
     # Save mp4 visualization (white mask on black background, as RGB)
-    mp4_path = output_path.replace(".npz", ".mp4").replace(".npy", ".mp4")
+    mp4_path = str(overlay_dir / f"{stem}_mask.mp4")
     mask_vis = (mask_array[:, 0] * 255).astype(np.uint8)  # [N, H, W], 0 or 255
     mask_rgb = np.stack([mask_vis, mask_vis, mask_vis], axis=-1)  # [N, H, W, 3]
     iio.imwrite(mp4_path, mask_rgb, fps=30, codec="libx264", plugin="pyav")
     log(f"saved mask video -> {mp4_path}")
 
     # Save overlay mp4 (colored mask on original video)
-    overlay_path = output_path.replace(".npz", "_overlay.mp4").replace(".npy", "_overlay.mp4")
+    overlay_mp4 = str(overlay_dir / f"{stem}_overlay.mp4")
     frames = iio.imread(video_path, plugin="pyav")  # [N, H, W, 3] uint8
     color = np.array([255, 64, 64], dtype=np.uint8)  # red tint
     alpha = 0.4
@@ -132,8 +138,8 @@ def segment_video(predictor, device, video_path, points, labels, frame_idx, outp
         m = mask_array[i, 0]  # [H, W] bool
         frame[m] = (frame[m] * (1 - alpha) + color * alpha).astype(np.uint8)
         overlay_frames.append(frame)
-    iio.imwrite(overlay_path, np.stack(overlay_frames), fps=30, codec="libx264", plugin="pyav")
-    log(f"saved overlay video -> {overlay_path}")
+    iio.imwrite(overlay_mp4, np.stack(overlay_frames), fps=30, codec="libx264", plugin="pyav")
+    log(f"saved overlay video -> {overlay_mp4}")
 
     log(f"total {time.time() - t0:.1f}s")
 
