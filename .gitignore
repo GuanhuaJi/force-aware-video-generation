@@ -1,0 +1,12 @@
+# Data captures
+capture_*/
+
+# Third-party symlinks (recreate locally)
+third_party/
+
+# Python
+__pycache__/
+*.pyc
+
+# Temp files
+*.tmp.*
