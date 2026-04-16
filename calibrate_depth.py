@@ -21,6 +21,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from sklearn.linear_model import RANSACRegressor
 
 
 def main():
@@ -76,50 +77,38 @@ def main():
     d_est_valid = d_est_0[valid].flatten()
     d_gt_valid = d_gt_0[valid].flatten()
 
-    # Least squares: d_gt = scale * d_est + offset
-    A = np.stack([d_est_valid, np.ones_like(d_est_valid)], axis=-1)
-    result_ls = np.linalg.lstsq(A, d_gt_valid, rcond=None)
-    scale, offset = result_ls[0]
-    print(f"Calibration: scale={scale:.6f}, offset={offset:.6f}")
+    # RANSAC-robust linear fit: d_gt = scale * d_est + offset
+    ransac = RANSACRegressor(
+        residual_threshold=0.02,  # 2cm inlier threshold
+        min_samples=0.5,
+        max_trials=1000,
+        random_state=42,
+    )
+    ransac.fit(d_est_valid.reshape(-1, 1), d_gt_valid)
+    scale = float(ransac.estimator_.coef_[0])
+    offset = float(ransac.estimator_.intercept_)
+    inlier_ratio = ransac.inlier_mask_.mean()
+    print(f"Calibration (RANSAC): scale={scale:.6f}, offset={offset:.6f}, inlier={inlier_ratio:.1%}")
 
     # --- Apply calibration to all depths ---
     depths_cal = scale * depths_est + offset
     print(f"Calibrated depth range: [{depths_cal.min():.4f}, {depths_cal.max():.4f}]")
 
     # --- Apply calibration to 3D coordinates ---
-    # coords are in world space. The depth estimation scale affects the Z (depth)
-    # axis and also X, Y since they're derived from depth.
-    # For points: world_coord = inv_extrinsics @ (inv_intrinsics @ pixel_homo * depth)
-    # So if depth scales by s and offsets by o, world coords scale/offset similarly.
-    # Since coords = f(depth), and depth_new = scale * depth_old + offset,
-    # we apply: coords_new = scale * coords_old + offset_correction
+    # coords are derived from: coord = ray_direction * depth
+    # where ray_direction = inv_K @ [u, v, 1] (constant per point).
+    # So coord_z = depth, coord_x = (u-cx)/fx * depth, etc.
     #
-    # More precisely, for each point at pixel (u,v) with depth d:
-    #   local = inv_K @ [u,v,1] * d
-    #   world = inv_E @ [local, 1]
-    # If d_new = s*d + o, then local_new = inv_K @ [u,v,1] * (s*d + o)
-    #   = s * local_old + o * inv_K @ [u,v,1]
-    # The offset term depends on pixel position, but for the world coords,
-    # we can re-derive them from the calibrated depths.
+    # If depth_new = scale * depth_old + offset, then:
+    #   coord_new = ray * (scale * d + offset)
+    #            = ray * d * (scale + offset / d)
+    #            = coord_old * (scale + offset / coord_z_old)
     #
-    # Simpler approach: scale and offset the coords directly.
-    # Since local coords are linear in depth, and world coords are affine
-    # transforms of local coords:
-    #   coords_new = scale * coords_old + offset * direction_per_point
-    #
-    # But we don't have per-point pixel info easily. A good approximation
-    # for small offsets: coords_cal = scale * coords + offset_shift
-    # where offset_shift is along the camera Z direction.
-    #
-    # Best approach: just scale coords by the same factor.
-    # coords = inv_E @ (inv_K @ pixel * depth) => coords proportional to depth
-    # So: coords_cal = scale * coords_old + offset * inv_E @ inv_K @ pixel_homo
-    # For simplicity and correctness, we scale coords by scale and shift by offset
-    # along the viewing direction (approximately Z in camera frame).
-
-    coords_cal = scale * coords + offset  # This handles the dominant scaling
-    # Note: the offset term is approximate since it should be directional,
-    # but for typical offsets this is close enough.
+    # This correctly scales x,y,z along each point's ray direction.
+    depth_per_point = coords[:, :, 2:3]  # (T, N, 1)
+    # Avoid division by zero for invalid points
+    safe_depth = np.where(np.abs(depth_per_point) > 1e-6, depth_per_point, 1e-6)
+    coords_cal = coords * (scale + offset / safe_depth)
 
     print(f"Coords before: z=[{coords[0,:,2].min():.4f}, {coords[0,:,2].max():.4f}]")
     print(f"Coords after:  z=[{coords_cal[0,:,2].min():.4f}, {coords_cal[0,:,2].max():.4f}]")
@@ -195,8 +184,10 @@ def main():
 
     # Print summary stats
     print(f"\n--- Calibration Summary ---")
+    print(f"  method:       RANSAC (2cm inlier threshold)")
     print(f"  scale:        {scale:.6f}")
     print(f"  offset:       {offset:.6f} m")
+    print(f"  inlier ratio: {inlier_ratio:.1%}")
     print(f"  median error: {np.median(abs_err)*100:.2f} cm")
     print(f"  mean error:   {np.mean(abs_err)*100:.2f} cm")
     print(f"  90th pct:     {np.percentile(abs_err, 90)*100:.2f} cm")

@@ -53,8 +53,13 @@ def draw_trajectory(ax, centroids, rotations, keyframes, title, axis_len=0.03):
     ax.legend()
 
 
-def draw_2d_view(ax, centroids, keyframes, axis1, axis2, label1, label2, title):
+def draw_2d_view(ax, centroids, keyframes, axis1, axis2, label1, label2, title,
+                 axis_labels=("X", "Y", "Z")):
     """Draw 2D orthographic projection of trajectory (no orientation axes)."""
+    # The third axis (not shown) — label its value at keyframes
+    third_axis = ({0, 1, 2} - {axis1, axis2}).pop()
+    third_label = axis_labels[third_axis]
+
     ax.plot(centroids[:, axis1], centroids[:, axis2], "k-", linewidth=1.5, alpha=0.6)
     ax.scatter(centroids[:, axis1], centroids[:, axis2],
                c=np.arange(len(centroids)), cmap="coolwarm", s=20, zorder=5)
@@ -62,7 +67,9 @@ def draw_2d_view(ax, centroids, keyframes, axis1, axis2, label1, label2, title):
     for kf in keyframes:
         c = centroids[kf]
         ax.plot(c[axis1], c[axis2], "ko", markersize=6, zorder=6)
-        ax.text(c[axis1], c[axis2], f" f{kf}", fontsize=9)
+        ax.text(c[axis1], c[axis2],
+                f" f{kf} ({c[axis1]:.3f}, {c[axis2]:.3f}, {third_label}={c[third_axis]:.3f})",
+                fontsize=7, va="bottom")
 
     ax.set_xlabel(f"{label1} (m)")
     ax.set_ylabel(f"{label2} (m)")
@@ -122,6 +129,7 @@ def main():
         gripper_coords_base[i] = pts_base
 
     centroids_base = gripper_coords_base.mean(axis=1)  # (T, 3)
+    centroids_rel = centroids_base - centroids_base[0:1]  # relative to frame 0 (frame 0 = origin)
 
     # --- Transform contact normals to base frame ---
     contact_normals_base = None
@@ -172,19 +180,19 @@ def main():
 
     fig = plt.figure(figsize=(12, 10))
     ax = fig.add_subplot(111, projection="3d")
-    draw_trajectory(ax, centroids_base, R_base, keyframes,
-                    "Gripper Trajectory + Contact Forces (base frame)\nAxes: R=X, G=Y, B=Z, Orange=Force")
+    draw_trajectory(ax, centroids_rel, R_base, keyframes,
+                    "Gripper Displacement + Contact Forces (relative to frame 0)\nAxes: R=X, G=Y, B=Z, Orange=Force")
 
     # Draw contact force vectors at gripper trajectory positions
     if contact_flags is not None and contact_flags.any():
         force_arrow_len = 0.03  # 3cm arrows
-        for t in range(min(len(contact_flags), len(centroids_base))):
+        for t in range(min(len(contact_flags), len(centroids_rel))):
             if not contact_flags[t]:
                 continue
             n = contact_normals_base[t]
             if np.linalg.norm(n) < 1e-6:
                 continue
-            g = centroids_base[t]  # draw at gripper position
+            g = centroids_rel[t]  # draw at gripper position
             ax.quiver(g[0], g[1], g[2],
                       n[0] * force_arrow_len, n[1] * force_arrow_len, n[2] * force_arrow_len,
                       color="orange", linewidth=2.5, arrow_length_ratio=0.25)
@@ -199,30 +207,40 @@ def main():
     print(f"Saved 3D view -> {path_3d}")
 
     # --- Visualization 2-4: orthographic views ---
+    # Compute a uniform square window across all 3 axes
+    margin = 0.03
+    mid = centroids_rel.mean(axis=0)
+    half = (centroids_rel.max(axis=0) - centroids_rel.min(axis=0)).max() / 2 + margin
+
     views = [
-        (0, 1, "X", "Y", "Top view (looking down Z)"),
-        (0, 2, "X", "Z", "Front view (looking down Y)"),
-        (1, 2, "Y", "Z", "Side view (looking down X)"),
+        (0, 1, "\u0394X", "\u0394Y", "Top view (looking down Z)"),
+        (0, 2, "\u0394X", "\u0394Z", "Front view (looking down Y)"),
+        (1, 2, "\u0394Y", "\u0394Z", "Side view (looking down X)"),
     ]
     view_names = ["top", "front", "side"]
 
     for (a1, a2, l1, l2, title), vname in zip(views, view_names):
-        fig, ax = plt.subplots(figsize=(10, 8))
-        draw_2d_view(ax, centroids_base, keyframes, a1, a2, l1, l2, title)
+        fig, ax = plt.subplots(figsize=(8, 8))
+        draw_2d_view(ax, centroids_rel, keyframes, a1, a2, l1, l2, title)
 
         # Draw contact force vectors at gripper positions on 2D views
         if contact_flags is not None and contact_flags.any():
             arrow_len = 0.02
-            for t in range(min(len(contact_flags), len(centroids_base))):
+            for t in range(min(len(contact_flags), len(centroids_rel))):
                 if not contact_flags[t]:
                     continue
                 n = contact_normals_base[t]
                 if np.linalg.norm(n) < 1e-6:
                     continue
-                g = centroids_base[t]
+                g = centroids_rel[t]
                 ax.annotate("", xy=(g[a1] + n[a1] * arrow_len, g[a2] + n[a2] * arrow_len),
                             xytext=(g[a1], g[a2]),
                             arrowprops=dict(arrowstyle="-|>", color="orange", lw=2))
+
+        # Uniform square window
+        ax.set_xlim(mid[a1] - half, mid[a1] + half)
+        ax.set_ylim(mid[a2] - half, mid[a2] + half)
+        ax.set_aspect("equal")
 
         plt.tight_layout()
         path_view = vis_base.parent / f"{vis_base.stem}_{vname}{vis_base.suffix}"
@@ -231,16 +249,15 @@ def main():
         print(f"Saved {vname} view -> {path_view}")
 
     # --- Summary ---
-    total_dist = np.sqrt(((centroids_base[1:] - centroids_base[:-1]) ** 2).sum(axis=1)).sum()
+    total_dist = np.sqrt(((centroids_rel[1:] - centroids_rel[:-1]) ** 2).sum(axis=1)).sum()
     print(f"\n--- Base Frame Trajectory Summary ---")
     print(f"  frames: {T_frames}")
+    print(f"  frame 0 absolute pos: [{centroids_base[0, 0]:.4f}, {centroids_base[0, 1]:.4f}, {centroids_base[0, 2]:.4f}]")
     print(f"  total path length: {total_dist*100:.1f} cm")
-    print(f"  start -> end: {np.linalg.norm(centroids_base[-1] - centroids_base[0])*100:.1f} cm")
+    print(f"  start -> end: {np.linalg.norm(centroids_rel[-1])*100:.1f} cm")
     for kf in keyframes:
-        t_vec = t_base[kf]
-        c = centroids_base[kf]
-        print(f"  frame {kf}: pos=[{c[0]:.4f}, {c[1]:.4f}, {c[2]:.4f}], "
-              f"t=[{t_vec[0]:.4f}, {t_vec[1]:.4f}, {t_vec[2]:.4f}]")
+        c = centroids_rel[kf]
+        print(f"  frame {kf}: displacement=[{c[0]:.4f}, {c[1]:.4f}, {c[2]:.4f}]")
 
 
 if __name__ == "__main__":
