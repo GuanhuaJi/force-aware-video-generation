@@ -12,12 +12,21 @@ Pipeline for analyzing manipulation videos: extracts gripper trajectory, contact
 | 4 | `sam2` | server :8767 | SAM2 video segmentation for object A and object B (point prompt) |
 | 5 | `gripper` | subprocess | Detect gripper bounding box + SAM2 segmentation (box prompt) |
 | 6 | `tapip3d` | subprocess | 3D point tracking within masked regions using TAPIP3D |
-| 7 | `calibrate` | subprocess | Align TAPIP3D depth estimates with ground-truth depth sensor data |
+| 7 | `calibrate` | subprocess | Align TAPIP3D depth estimates with ground-truth depth sensor data (optional vertical-tilt correction) |
 | 8 | `gripper_pose` | subprocess | AprilTag camera-to-base calibration + gripper 6DoF trajectory extraction |
 | 9 | `contact` | subprocess | Detect per-frame contact between object A and object B (normals + centers) |
 | 10 | `base_transform` | subprocess | Transform gripper trajectory and contact normals from camera frame to robot base frame |
-| 11 | `loudness` | local | Per-frame LUFS audio loudness analysis |
-| 12 | `assemble_pkl` | local | Assemble trajectory, contact forces, and loudness into a single `pipeline_outputs.pkl` |
+| 11 | `sam_audio` | server :8766 | SAM-Audio target-audio separation guided by a text prompt and a SAM2 mask |
+| 12 | `loudness` | local | Per-frame LUFS loudness analysis on the SAM-Audio target wav |
+| 13 | `assemble_pkl` | local | Assemble trajectory, contact forces, and loudness into a single `pipeline_outputs.pkl` |
+
+### VRAM-aware server management
+
+The pipeline manages server lifetimes so only one large model is resident on the GPU at a time:
+
+- After step 2, `molmopoint` receives `POST /shutdown` and exits, freeing VRAM for TAPIP3D (step 6).
+- Before step 11, the pipeline launches `sam_audio_server.py` on demand (env `sam-audio`) and waits for it to become ready on `127.0.0.1:8766`.
+- `start_servers.sh` therefore only starts `molmopoint` and `sam2`; `sam-audio` is started on demand by the pipeline.
 
 ## Setup
 
@@ -30,6 +39,7 @@ The following conda environments are required:
 | `base` | pipeline.py, calibrate_depth.py, detect_contact.py, transform_to_base.py, analyze_loudness.py |
 | `molmopoint` | molmopoint_server.py |
 | `sam2` | sam2_server.py |
+| `sam-audio` | sam_audio_server.py (auto-launched by pipeline at step 11) |
 | `gripper_det` | detect_gripper.py |
 | `tapip3d` | run_tapip3d.py |
 
@@ -54,8 +64,9 @@ MolmoPoint and SAM-Audio are pip-installed in their respective conda environment
 bash start_servers.sh
 ```
 
-This starts MolmoPoint (:8765) and SAM2 (:8767) servers.
-Wait for all servers to print "ready" before running the pipeline.
+This starts MolmoPoint (:8765) and SAM2 (:8767). Wait for all servers to print "ready" before running the pipeline. `Ctrl+C` cleanly terminates all children.
+
+SAM-Audio (:8766) is **not** started by this script — the pipeline spawns it on demand (after MolmoPoint has been shut down) so they never occupy the GPU simultaneously.
 
 ### 2. Run pipeline
 
@@ -87,9 +98,12 @@ Skipped steps load results from the previous `pipeline_result.json`.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--start-from` | `extract_frame` | Resume from this step |
+| `--start-from` | `extract_frame` | Resume from this step (see the pipeline step table above) |
 | `--subsample-factor` | 6 | TAPIP3D: keep every Nth frame |
 | `--grid-spacing` | 8 | TAPIP3D: query point density within masks |
+| `--vertical-tilt` | off | Fit depth offset as a linear function of pixel row to cancel the top-biased-far / bottom-biased-near tilt in monocular depth |
+| `--sam-audio-description` | `"the sound of {object_a} and {object_b}"` | Text prompt for SAM-Audio separation |
+| `--sam-audio-mask` | `union` | Which SAM2 mask guides SAM-Audio: `none`, `object_a`, `object_b`, `gripper`, or `union` (object_a ∪ object_b ∪ gripper) |
 
 ## Outputs
 
@@ -124,7 +138,11 @@ capture_folder/
     gripper_trajectory_base.npz # Gripper trajectory (base frame)
     contact.npz                 # Per-frame contact detection results
   audio/
-    loudness.npz                # Per-frame LUFS + linearized loudness
+    video_target.wav            # SAM-Audio: separated target audio (prompt-matched)
+    video_residual.wav          # SAM-Audio: residual (everything else)
+    loudness.npz                # Per-frame LUFS + linearized loudness (computed on video_target.wav)
+  masks/
+    sam_audio_union.npz         # object_a ∪ object_b ∪ gripper mask, only when --sam-audio-mask=union
 ```
 
 ### PKL format (`pipeline_outputs.pkl`)
@@ -166,23 +184,29 @@ Each server loads its model once and stays running for repeated queries.
 |--------|------|----------|-------|--------|
 | MolmoPoint | 8765 | POST /infer | image_path, prompt | points |
 | SAM2 | 8767 | POST /segment | video_path, points/box, output_path | mask .npz |
+| SAM-Audio | 8766 | POST /separate | video_path, description, mask_path, output_dir | target.wav + residual.wav |
+
+All three servers also accept `POST /shutdown`, which the pipeline uses to free GPU VRAM between stages.
 
 ## File Structure
 
 ```
 force-aware-video-generation/
-  pipeline.py              # Main pipeline (12 steps)
-  start_servers.sh         # Launch all servers
+  pipeline.py              # Main pipeline (13 steps)
+  start_servers.sh         # Launch molmopoint + sam2 servers
   molmopoint_server.py     # MolmoPoint server (:8765)
   molmopoint_client.py     # MolmoPoint standalone client
   sam2_server.py           # SAM2 server (:8767)
+  sam_audio_server.py      # SAM-Audio server (:8766, launched on demand)
+  sam_audio_client.py      # SAM-Audio standalone client
   detect_gripper.py        # Gripper detection (subprocess)
   run_tapip3d.py           # TAPIP3D tracking (subprocess)
-  calibrate_depth.py       # Depth calibration
-  apriltag_board_pose.py   # AprilTag camera-to-base calibration
+  calibrate_depth.py       # Depth calibration (supports --vertical-tilt)
+  apriltag_board_pose.py   # AprilTag camera-to-base calibration (Umeyama, partial-tag tolerant)
   extract_gripper_trajectory.py  # Gripper 6DoF trajectory extraction
   detect_contact.py        # Contact detection between objects
   transform_to_base.py     # Camera-to-base frame transform
   analyze_loudness.py      # Audio loudness analysis
+  visualize_pointcloud.py  # Point-cloud visualization helper
   third_party/             # Symlinks to external repos
 ```

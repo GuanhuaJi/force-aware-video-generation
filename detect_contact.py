@@ -7,7 +7,6 @@ For each frame:
 3. Find nearest pairs (A->B) in 3D
 4. If enough pairs < 5mm -> contact detected
 5. Compute contact normal (avg A->B vector for pairs < 10mm)
-
 Outputs:
   - contact .npz with per-frame contact status, normals, pair counts
   - overlay .mp4 with contact normal arrow on video
@@ -50,9 +49,9 @@ def main():
     ap.add_argument("--overlay-output", required=True, help="output overlay .mp4")
     ap.add_argument("--subsample-factor", type=int, default=6)
     ap.add_argument("--dilate-px", type=int, default=10, help="2D mask dilation in pixels")
-    ap.add_argument("--contact-dist", type=float, default=0.005, help="contact threshold (m)")
+    ap.add_argument("--contact-dist", type=float, default=0.003, help="contact threshold (m)")
     ap.add_argument("--normal-dist", type=float, default=0.01, help="normal computation threshold (m)")
-    ap.add_argument("--min-pairs", type=int, default=20, help="min pairs for contact")
+    ap.add_argument("--min-pairs", type=int, default=35, help="min pairs for contact")
     args = ap.parse_args()
 
     # --- Load data ---

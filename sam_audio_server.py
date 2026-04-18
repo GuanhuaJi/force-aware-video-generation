@@ -112,6 +112,20 @@ class Handler(BaseHTTPRequestHandler):
     device = None
 
     def do_POST(self):
+        if self.path == "/shutdown":
+            resp = b'{"status":"shutting down"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+            self.wfile.flush()
+            import os, threading
+            log("received /shutdown — exiting")
+            threading.Thread(
+                target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True,
+            ).start()
+            return
         if self.path != "/separate":
             self.send_error(404)
             return

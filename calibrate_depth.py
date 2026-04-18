@@ -35,6 +35,10 @@ def main():
     ap.add_argument("--cx", type=float, default=656.6795654296875)
     ap.add_argument("--cy", type=float, default=374.52691650390625)
     ap.add_argument("--max-depth", type=float, default=1.0, help="only fit within this depth range (meters)")
+    ap.add_argument("--vertical-tilt", action="store_true",
+                    help="fit offset as a linear function of pixel row v: "
+                         "d_gt = a*d_est + b0 + b1*v. Corrects the common monocular "
+                         "depth tilt where top-of-image is biased farther than bottom.")
     args = ap.parse_args()
 
     # --- Load data ---
@@ -77,21 +81,46 @@ def main():
     d_est_valid = d_est_0[valid].flatten()
     d_gt_valid = d_gt_0[valid].flatten()
 
-    # RANSAC-robust linear fit: d_gt = scale * d_est + offset
+    # Per-pixel v coordinates (row index) at inference resolution, used only
+    # when --vertical-tilt is set. v grows downward: v=0 is top of image.
+    vs_grid = np.broadcast_to(np.arange(H_inf, dtype=np.float32)[:, None],
+                              (H_inf, W_inf))
+
+    # RANSAC-robust linear fit
     ransac = RANSACRegressor(
         residual_threshold=0.02,  # 2cm inlier threshold
         min_samples=0.5,
         max_trials=1000,
         random_state=42,
     )
-    ransac.fit(d_est_valid.reshape(-1, 1), d_gt_valid)
-    scale = float(ransac.estimator_.coef_[0])
-    offset = float(ransac.estimator_.intercept_)
-    inlier_ratio = ransac.inlier_mask_.mean()
-    print(f"Calibration (RANSAC): scale={scale:.6f}, offset={offset:.6f}, inlier={inlier_ratio:.1%}")
+    if args.vertical_tilt:
+        # Model: d_gt = a * d_est + b0 + b1 * v
+        v_valid = vs_grid[valid].flatten()
+        X = np.stack([d_est_valid, v_valid], axis=1)  # (N, 2)
+        ransac.fit(X, d_gt_valid)
+        a = float(ransac.estimator_.coef_[0])
+        b1 = float(ransac.estimator_.coef_[1])
+        b0 = float(ransac.estimator_.intercept_)
+        scale = a       # kept for downstream compatibility (scalar part)
+        offset = b0     # the v-independent piece
+        inlier_ratio = ransac.inlier_mask_.mean()
+        print(f"Calibration (RANSAC, vertical-tilt): "
+              f"a={a:.6f}, b0={b0:.6f}, b1={b1:.6f} m/pixel, inlier={inlier_ratio:.1%}")
+    else:
+        # Model: d_gt = scale * d_est + offset (original behavior)
+        ransac.fit(d_est_valid.reshape(-1, 1), d_gt_valid)
+        scale = float(ransac.estimator_.coef_[0])
+        offset = float(ransac.estimator_.intercept_)
+        b1 = 0.0
+        inlier_ratio = ransac.inlier_mask_.mean()
+        print(f"Calibration (RANSAC): scale={scale:.6f}, offset={offset:.6f}, inlier={inlier_ratio:.1%}")
 
     # --- Apply calibration to all depths ---
-    depths_cal = scale * depths_est + offset
+    if args.vertical_tilt:
+        # depth_cal[t, v, u] = a * depth_est[t, v, u] + b0 + b1 * v
+        depths_cal = scale * depths_est + offset + b1 * vs_grid[None, :, :]
+    else:
+        depths_cal = scale * depths_est + offset
     print(f"Calibrated depth range: [{depths_cal.min():.4f}, {depths_cal.max():.4f}]")
 
     # --- Apply calibration to 3D coordinates ---
@@ -99,16 +128,24 @@ def main():
     # where ray_direction = inv_K @ [u, v, 1] (constant per point).
     # So coord_z = depth, coord_x = (u-cx)/fx * depth, etc.
     #
-    # If depth_new = scale * depth_old + offset, then:
-    #   coord_new = ray * (scale * d + offset)
-    #            = ray * d * (scale + offset / d)
-    #            = coord_old * (scale + offset / coord_z_old)
+    # Non-tilt:
+    #   depth_new = scale * d + offset
+    #   coord_new = coord_old * (scale + offset / coord_z_old)
     #
-    # This correctly scales x,y,z along each point's ray direction.
+    # Vertical-tilt: we need each point's v (pixel row). Recover it from
+    # the original coord via the camera model: v = cy + fy * y / z.
+    #   depth_new = a * z + b0 + b1 * v
+    #   coord_new = coord_old * depth_new / z
     depth_per_point = coords[:, :, 2:3]  # (T, N, 1)
-    # Avoid division by zero for invalid points
     safe_depth = np.where(np.abs(depth_per_point) > 1e-6, depth_per_point, 1e-6)
-    coords_cal = coords * (scale + offset / safe_depth)
+    if args.vertical_tilt:
+        cy_inf = float(K_real[1, 2])
+        fy_inf = float(K_real[1, 1])
+        v_per_point = cy_inf + fy_inf * coords[:, :, 1:2] / safe_depth  # (T, N, 1)
+        depth_new = scale * depth_per_point + offset + b1 * v_per_point
+        coords_cal = coords * (depth_new / safe_depth)
+    else:
+        coords_cal = coords * (scale + offset / safe_depth)
 
     print(f"Coords before: z=[{coords[0,:,2].min():.4f}, {coords[0,:,2].max():.4f}]")
     print(f"Coords after:  z=[{coords_cal[0,:,2].min():.4f}, {coords_cal[0,:,2].max():.4f}]")
@@ -122,7 +159,8 @@ def main():
     data["depths"] = depths_cal.astype(np.float32)
     data["coords"] = coords_cal.astype(np.float32)
     data["intrinsics"] = np.tile(K_real, (T, 1, 1))
-    data["calibration"] = np.array([scale, offset], dtype=np.float32)
+    # calibration = [scale, offset, b1]; b1==0 means plain 2-parameter fit.
+    data["calibration"] = np.array([scale, offset, b1], dtype=np.float32)
 
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -174,7 +212,13 @@ def main():
     axes[1, 1].set_title(f"Error Distribution (<{args.max_depth}m)")
     axes[1, 1].legend()
 
-    plt.suptitle(f"Depth Calibration (fit within {args.max_depth}m): scale={scale:.4f}, offset={offset:.4f}m", fontsize=14)
+    if args.vertical_tilt:
+        title = (f"Depth Calibration with vertical tilt (<{args.max_depth}m): "
+                 f"a={scale:.4f}, b0={offset:.4f}m, b1={b1*1000:.3f}mm/pixel")
+    else:
+        title = (f"Depth Calibration (fit within {args.max_depth}m): "
+                 f"scale={scale:.4f}, offset={offset:.4f}m")
+    plt.suptitle(title, fontsize=14)
     plt.tight_layout()
 
     vis_path = Path(args.vis_output)
@@ -184,9 +228,13 @@ def main():
 
     # Print summary stats
     print(f"\n--- Calibration Summary ---")
-    print(f"  method:       RANSAC (2cm inlier threshold)")
-    print(f"  scale:        {scale:.6f}")
-    print(f"  offset:       {offset:.6f} m")
+    print(f"  method:       RANSAC (2cm inlier threshold)"
+          f"{' + vertical tilt' if args.vertical_tilt else ''}")
+    print(f"  scale (a):    {scale:.6f}")
+    print(f"  offset (b0):  {offset:.6f} m")
+    if args.vertical_tilt:
+        print(f"  tilt   (b1):  {b1:.6f} m/pixel "
+              f"(= {b1 * 1000:.3f} mm per pixel down)")
     print(f"  inlier ratio: {inlier_ratio:.1%}")
     print(f"  median error: {np.median(abs_err)*100:.2f} cm")
     print(f"  mean error:   {np.mean(abs_err)*100:.2f} cm")

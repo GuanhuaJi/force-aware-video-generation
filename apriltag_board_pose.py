@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import cv2
@@ -15,6 +16,55 @@ TAG_SIZE = 0.06
 FAMILY = "tag36h11"
 ROBOT_OFFSET_M = 0.15
 K = np.array([[FX, 0, CX], [0, FY, CY], [0, 0, 1]], dtype=np.float64)
+
+# Known 2x3 AprilTag board layout. Values are unitless (col, row) indices in
+# the board's own frame (tag +X = right, tag +Y = up). The exact spacing is
+# recovered at fit time, so only relative positions matter here.
+#   top row (board +y):    5   4   3
+#   bottom row (board -y): 2   1   0
+TAG_LAYOUT = {
+    0: (+1, -1), 1: ( 0, -1), 2: (-1, -1),
+    3: (+1, +1), 4: ( 0, +1), 5: (-1, +1),
+}
+
+
+def fit_board_pose(detections):
+    """Fit the rigid board pose from AprilTag detections via Umeyama.
+
+    Given each detected tag's 3D center (pose_t) in camera frame and its
+    known position on the board (via TAG_LAYOUT), solve for the rigid
+    transform that takes board-frame points to camera-frame points.
+    Returns (R_board, t_board) where t_board is the board center in
+    camera frame. Needs at least 3 detected+known tags.
+    """
+    layout_pts, cam_pts = [], []
+    for d in detections:
+        if d.tag_id not in TAG_LAYOUT:
+            continue
+        col, row = TAG_LAYOUT[d.tag_id]
+        layout_pts.append([float(col), float(row), 0.0])
+        cam_pts.append(np.asarray(d.pose_t, dtype=float).reshape(3))
+    if len(layout_pts) < 3:
+        raise RuntimeError(
+            f"need at least 3 known tags, got {len(layout_pts)} "
+            f"(detected ids: {sorted(d.tag_id for d in detections)})")
+    layout_pts = np.asarray(layout_pts)
+    cam_pts = np.asarray(cam_pts)
+
+    mu_b = layout_pts.mean(axis=0)
+    mu_c = cam_pts.mean(axis=0)
+    bc = layout_pts - mu_b
+    cc = cam_pts - mu_c
+    H = bc.T @ cc / len(bc)
+    U, D, Vt = np.linalg.svd(H)
+    S = np.eye(3)
+    if np.linalg.det(U) * np.linalg.det(Vt) < 0:
+        S[2, 2] = -1
+    R_board = Vt.T @ S @ U.T
+    var_b = (bc ** 2).sum() / len(bc)
+    scale = (D * np.diag(S)).sum() / var_b if var_b > 0 else 1.0
+    t_board = mu_c - scale * R_board @ mu_b
+    return R_board, t_board
 
 
 def average_rotation(rotations):
@@ -77,12 +127,19 @@ def main():
                         refine_edges=1, decode_sharpening=0.25)
     detections = detector.detect(gray, estimate_tag_pose=True,
                                  camera_params=(FX, FY, CX, CY), tag_size=TAG_SIZE)
-    if len(detections) != 6:
-        raise RuntimeError(f"Expected 6 tags, got {len(detections)}")
+    detected_ids = sorted(d.tag_id for d in detections)
+    # To stderr so we don't pollute the JSON-on-stdout contract that
+    # pipeline.py's wrapper relies on.
+    print(f"detected {len(detections)} tag(s): ids={detected_ids}",
+          file=sys.stderr, flush=True)
 
-    centers = np.stack([np.asarray(d.pose_t).reshape(3) for d in detections])
+    # Recover board pose using whichever tags were actually seen. Uses the
+    # known tag layout so the board center is correct even when some tags
+    # (e.g. behind a gripper) are missing. Still averages per-tag rotations
+    # for the display-frame rotation, because tag-pose rotation estimates
+    # are usually more precise than position-only fits.
+    R_board_pos, board_center = fit_board_pose(detections)
     rots = [np.asarray(d.pose_R) for d in detections]
-    board_center = centers.mean(axis=0)
     board_r_display = tag_to_display(average_rotation(rots))
     robot_center = board_center - board_r_display[:, 2] * ROBOT_OFFSET_M
     robot_r = display_to_robot(board_r_display)

@@ -1,5 +1,10 @@
 # Data captures
 capture_*/
+carrot*/
+ts/
+
+# Model checkpoints
+.checkpoints/
 
 # Third-party symlinks (recreate locally)
 third_party/

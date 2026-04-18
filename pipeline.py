@@ -11,10 +11,13 @@ Usage:
 """
 
 import argparse
+import atexit
 import json
 import pickle
+import socket
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -26,12 +29,104 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 MOLMOPOINT_URL = "http://127.0.0.1:8765/infer"
+MOLMOPOINT_SHUTDOWN_URL = "http://127.0.0.1:8765/shutdown"
 SAM_AUDIO_URL = "http://127.0.0.1:8766/separate"
+SAM_AUDIO_SHUTDOWN_URL = "http://127.0.0.1:8766/shutdown"
 SAM2_URL = "http://127.0.0.1:8767/segment"
+
+ENVS_ROOT = Path("/home/envs")
+SAM_AUDIO_PY = ENVS_ROOT / "sam-audio" / "bin" / "python"
+SAM_AUDIO_SERVER = REPO_DIR / "sam_audio_server.py"
 
 
 def log(msg):
     print(f"[pipeline] {msg}", flush=True)
+
+
+def _port_open(host, port, timeout=1.0):
+    """True iff something is accepting on host:port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        try:
+            s.connect((host, port))
+            return True
+        except OSError:
+            return False
+
+
+def shutdown_server(url, name, wait_port=None, timeout=30):
+    """POST /shutdown to a server and wait for its port to close.
+
+    Silent no-op if the server isn't reachable (e.g. already dead).
+    """
+    try:
+        req = urllib.request.Request(url, data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            r.read()
+        log(f"  sent shutdown to {name}")
+    except (urllib.error.URLError, ConnectionRefusedError, OSError) as e:
+        log(f"  {name} not reachable for shutdown ({e}) — assuming already stopped")
+        return
+    if wait_port is not None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not _port_open("127.0.0.1", wait_port):
+                log(f"  {name} port {wait_port} closed")
+                return
+            time.sleep(0.5)
+        log(f"  WARNING: {name} port {wait_port} still open after {timeout}s")
+
+
+def spawn_sam_audio_server():
+    """Spawn sam_audio_server.py as a subprocess (non-blocking). Returns the
+    Popen handle, or None if a server is already listening on 8766. Registers
+    an atexit hook to kill it if the pipeline crashes. Does NOT wait for the
+    model to finish loading — call wait_sam_audio_ready() before hitting it."""
+    if _port_open("127.0.0.1", 8766):
+        log("  sam-audio already running on :8766 — reusing")
+        return None
+    if not SAM_AUDIO_PY.is_file():
+        raise FileNotFoundError(f"sam-audio python not found: {SAM_AUDIO_PY}")
+    log(f"  spawning sam-audio server ({SAM_AUDIO_PY}), loading in background ...")
+    proc = subprocess.Popen(
+        [str(SAM_AUDIO_PY), str(SAM_AUDIO_SERVER)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+    def _kill_on_exit():
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+    atexit.register(_kill_on_exit)
+    return proc
+
+
+def wait_sam_audio_ready(proc=None, timeout=600):
+    """Block until port 8766 accepts connections, or proc has exited, or timeout."""
+    if _port_open("127.0.0.1", 8766):
+        log("  sam-audio already ready")
+        return
+    t0 = time.time()
+    deadline = t0 + timeout
+    while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"sam-audio exited during startup (code {proc.returncode})")
+        if _port_open("127.0.0.1", 8766):
+            log(f"  sam-audio ready on :8766 (after {int(time.time() - t0)}s wait)")
+            return
+        time.sleep(2)
+    raise TimeoutError(f"sam-audio did not become ready within {timeout}s")
+
+
+def launch_sam_audio_server(timeout=600):
+    """Backward-compatible helper: spawn + block until ready."""
+    proc = spawn_sam_audio_server()
+    wait_sam_audio_ready(proc, timeout=timeout)
+    return proc
 
 
 def extract_first_frame(video_path, output_path):
@@ -159,8 +254,8 @@ def call_sam_audio(video_path, description, mask_path="", output_dir=""):
 
 
 STEPS = ["extract_frame", "molmopoint", "overlay", "sam2", "gripper", "tapip3d",
-         "calibrate", "gripper_pose", "contact", "base_transform", "loudness",
-         "assemble_pkl"]
+         "calibrate", "gripper_pose", "contact", "base_transform",
+         "sam_audio", "loudness", "assemble_pkl"]
 
 
 def main():
@@ -172,6 +267,17 @@ def main():
                     help=f"resume from this step: {STEPS}")
     ap.add_argument("--subsample-factor", type=int, default=6, help="TAPIP3D: keep every Nth frame")
     ap.add_argument("--grid-spacing", type=int, default=8, help="TAPIP3D: sample every Nth pixel in mask")
+    ap.add_argument("--sam-audio-description",
+                    help="text prompt for SAM-Audio (default: 'the sound of {object_a} and {object_b}')")
+    ap.add_argument("--sam-audio-mask",
+                    choices=["none", "object_a", "object_b", "gripper", "union"],
+                    default="union",
+                    help="which SAM2 mask to use for visual prompting in sam-audio. "
+                         "'union' = object_a ∪ object_b ∪ gripper (default).")
+    ap.add_argument("--vertical-tilt", action="store_true",
+                    help="pass --vertical-tilt to calibrate_depth (fits a "
+                         "v-linear offset so top-biased-far / bottom-biased-near "
+                         "tilt in monocular depth is removed).")
     args = ap.parse_args()
 
     capture_dir = Path(args.capture_dir).resolve()
@@ -225,9 +331,20 @@ def main():
         log(f"  object_b points: {points_b}")
     else:
         log("step 2: skipped (molmopoint)")
-        points_a = prev["object_a"]["points"]
-        points_b = prev["object_b"]["points"]
+        # pipeline_result.json may not exist (prior run crashed before save).
+        # Fall back to empty lists so resume doesn't crash; steps after
+        # overlay/sam2 don't actually need these points.
+        points_a = prev.get("object_a", {}).get("points", [])
+        points_b = prev.get("object_b", {}).get("points", [])
     timings["molmopoint"] = time.time() - t0
+
+    # molmopoint is no longer needed after step 2 — shut it down to free
+    # GPU VRAM for TAPIP3D. shutdown_server is a no-op if molmopoint
+    # isn't running (e.g. resume past step 2). sam-audio is assumed to
+    # be kept running externally on :8766 and is NOT managed here.
+    if start <= STEPS.index("molmopoint"):
+        log("shutting down molmopoint to free VRAM")
+        shutdown_server(MOLMOPOINT_SHUTDOWN_URL, "molmopoint", wait_port=8765)
 
     # --- Step 3: Overlay points on first frame ---
     t0 = time.time()
@@ -331,6 +448,8 @@ def main():
             "--vis-output", depth_cal_vis,
             "--max-depth", "1.0",
         ]
+        if args.vertical_tilt:
+            cmd.append("--vertical-tilt")
         result_proc = subprocess.run(cmd, text=True)
         if result_proc.returncode != 0:
             raise RuntimeError(f"calibrate_depth failed (exit {result_proc.returncode})")
@@ -429,17 +548,79 @@ def main():
         log("step 10: skipped (base_transform)")
     timings["base_transform"] = time.time() - t0
 
-    # --- Step 11: Loudness analysis ---
+    # --- Step 11: SAM-Audio separation ---
     t0 = time.time()
     audio_dir = capture_dir / "audio"
+    sam_audio_target = str(audio_dir / "video_target.wav")
+    sam_audio_residual = str(audio_dir / "video_residual.wav")
+    sam_audio_description = args.sam_audio_description or \
+        f"the sound of {args.object_a} and {args.object_b}"
+    union_mask_path = str(masks_dir / "sam_audio_union.npz")
+    if start <= STEPS.index("sam_audio"):
+        audio_dir.mkdir(exist_ok=True)
+
+        # sam-audio is assumed to be kept running externally on :8766.
+        # Check it's reachable so we fail loud if it isn't.
+        if not _port_open("127.0.0.1", 8766):
+            raise RuntimeError(
+                "sam-audio server not reachable on 127.0.0.1:8766. "
+                "Start it manually: /home/envs/sam-audio/bin/python "
+                "/home/force-aware-video-generation/sam_audio_server.py")
+        log("step 11: sam-audio server reachable on :8766")
+
+        # Resolve which mask to send to SAM-Audio.
+        if args.sam_audio_mask == "none":
+            sam_audio_mask_path = ""
+        elif args.sam_audio_mask == "object_a":
+            sam_audio_mask_path = mask_a_path
+        elif args.sam_audio_mask == "object_b":
+            sam_audio_mask_path = mask_b_path
+        elif args.sam_audio_mask == "gripper":
+            sam_audio_mask_path = mask_gripper_path or ""
+        elif args.sam_audio_mask == "union":
+            # object_a ∪ object_b ∪ gripper (only include gripper if detected)
+            parts = [mask_a_path, mask_b_path]
+            if mask_gripper_path:
+                parts.append(mask_gripper_path)
+            union = None
+            for p in parts:
+                m = np.load(p)["mask"]
+                union = m if union is None else np.logical_or(union, m)
+            np.savez(union_mask_path, mask=union)
+            log(f"  union mask -> {union_mask_path} "
+                f"({union.sum()} True pixels over {union.shape})")
+            sam_audio_mask_path = union_mask_path
+        else:
+            raise ValueError(f"unknown sam-audio-mask choice: {args.sam_audio_mask}")
+
+        log(f"step 11: SAM-Audio separation (desc='{sam_audio_description}', "
+            f"mask={args.sam_audio_mask})")
+        sa_result = call_sam_audio(
+            video_path=video_path,
+            description=sam_audio_description,
+            mask_path=sam_audio_mask_path,
+            output_dir=str(audio_dir),
+        )
+        sam_audio_target = sa_result["target_path"]
+        sam_audio_residual = sa_result["residual_path"]
+        log(f"  target   -> {sam_audio_target}")
+        log(f"  residual -> {sam_audio_residual}")
+        # Leaves sam-audio running; it is managed externally.
+    else:
+        log("step 11: skipped (sam_audio)")
+    timings["sam_audio"] = time.time() - t0
+
+    # --- Step 12: Loudness analysis on SAM-Audio target ---
+    t0 = time.time()
     loudness_path = str(audio_dir / "loudness.npz")
     loudness_plot = str(overlays_dir / "loudness.png")
     if start <= STEPS.index("loudness"):
         audio_dir.mkdir(exist_ok=True)
-        log("step 11: loudness analysis")
+        log("step 12: loudness analysis on SAM-Audio target")
+        # analyze_loudness.py takes --video but PyAV accepts .wav via the same path.
         cmd = [
             "python", str(REPO_DIR / "analyze_loudness.py"),
-            "--video", video_path,
+            "--video", sam_audio_target,
             "--output", loudness_path,
             "--plot", loudness_plot,
         ]
@@ -447,14 +628,14 @@ def main():
         if result_proc.returncode != 0:
             raise RuntimeError(f"analyze_loudness failed (exit {result_proc.returncode})")
     else:
-        log("step 11: skipped (loudness)")
+        log("step 12: skipped (loudness)")
     timings["loudness"] = time.time() - t0
 
-    # --- Step 12: Assemble final PKL ---
+    # --- Step 13: Assemble final PKL ---
     t0 = time.time()
     pkl_path = str(capture_dir / "pipeline_outputs.pkl")
     if start <= STEPS.index("assemble_pkl"):
-        log("step 12: assembling final PKL")
+        log("step 13: assembling final PKL")
 
         # Load gripper trajectory (base frame)
         traj_base = np.load(gripper_base_path)
@@ -535,6 +716,9 @@ def main():
             "force_base_source": str(capture_dir / "tracking" / "contact.npz"),
             "original_audio_loudness_source": loudness_path,
             "audio_source_video": video_path,
+            "sam_audio_target_wav": sam_audio_target,
+            "sam_audio_description": sam_audio_description,
+            "sam_audio_mask_choice": args.sam_audio_mask,
             "frame_step": subsample,
             "fps": video_fps,
             "audio_source_duration_sec": video_duration,
@@ -549,7 +733,7 @@ def main():
             pickle.dump(pkl_data, f)
         log(f"  PKL saved -> {pkl_path}")
     else:
-        log("step 12: skipped (assemble_pkl)")
+        log("step 13: skipped (assemble_pkl)")
     timings["assemble_pkl"] = time.time() - t0
 
     # --- Timing summary ---
@@ -574,7 +758,9 @@ def main():
         "gripper_trajectory": {"camera_frame": gripper_traj_path, "base_frame": gripper_base_path},
         "T_robot_camera": t_robot_camera_json,
         "contact": {"path": contact_path},
-        "loudness": {"path": loudness_path, "plot": loudness_plot},
+        "sam_audio": {"target": sam_audio_target, "residual": sam_audio_residual,
+                      "description": sam_audio_description, "mask_choice": args.sam_audio_mask},
+        "loudness": {"path": loudness_path, "plot": loudness_plot, "source": sam_audio_target},
         "pipeline_pkl": pkl_path,
         "timings": {k: round(v, 1) for k, v in timings.items()},
         "total_time": round(total, 1),
@@ -606,8 +792,46 @@ How to run:
         --object-b "white radish" \
         --start-from gripper
 
-Steps: extract_frame -> molmopoint -> overlay -> sam2 -> gripper
-
 Input folder must contain: video.mp4, depth.npy, april_tag_image.png
 Output: pipeline_result.json in the capture folder.
+
+--------------------------------------------------------------------------
+All possible --start-from values (in order):
+
+    extract_frame    step 1  — extract first frame from video.mp4
+    molmopoint       step 2  — locate object_a / object_b (MolmoPoint)
+    overlay          step 3  — draw points on first frame
+    sam2             step 4  — SAM2 masks for object_a + object_b
+    gripper          step 5  — gripper detection + SAM2 gripper mask
+    tapip3d          step 6  — 3D point tracking
+    calibrate        step 7  — depth calibration (use --vertical-tilt)
+    gripper_pose     step 8  — AprilTag T_robot_camera + gripper trajectory
+    contact          step 9  — object_a ↔ object_b contact detection
+    base_transform   step 10 — camera-frame → base-frame transforms
+    sam_audio        step 11 — SAM-Audio target-audio separation
+    loudness         step 12 — LUFS loudness on SAM-Audio target wav
+    assemble_pkl     step 13 — write pipeline_outputs.pkl
+
+Example — rerun from calibration with vertical-tilt correction:
+
+    python /home/force-aware-video-generation/pipeline.py \
+        /home/force-aware-video-generation/carrot2 \
+        --object-a "yellow peeler" \
+        --object-b "carrot" \
+        --start-from calibrate \
+        --vertical-tilt
+
+
+            python /home/force-aware-video-generation/pipeline.py \
+        /home/force-aware-video-generation/carrot4 \
+        --object-a "yellow peeler" \
+        --object-b "carrot" \
+        --vertical-tilt
+
+
+        python /home/force-aware-video-generation/pipeline.py \
+        /home/force-aware-video-generation/carrot5 \
+        --object-a "yellow peeler" \
+        --object-b "carrot" \
+        --vertical-tilt --start-from "contact"
 """
