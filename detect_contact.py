@@ -51,7 +51,7 @@ def main():
     ap.add_argument("--dilate-px", type=int, default=10, help="2D mask dilation in pixels")
     ap.add_argument("--contact-dist", type=float, default=0.003, help="contact threshold (m)")
     ap.add_argument("--normal-dist", type=float, default=0.01, help="normal computation threshold (m)")
-    ap.add_argument("--min-pairs", type=int, default=35, help="min pairs for contact")
+    ap.add_argument("--min-pairs", type=int, default=30, help="min pairs for contact")
     args = ap.parse_args()
 
     # --- Load data ---

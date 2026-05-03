@@ -137,6 +137,71 @@ def extract_first_frame(video_path, output_path):
     return output_path
 
 
+def truncate_video(input_path, output_path):
+    """Drop the first video frame and the matching 1/fps slice of audio.
+
+    Re-encodes video (h264) and audio (aac). Note: depth.npy is NOT touched
+    here — it was captured aligned to the *original* frame 0, so after this
+    truncation the calibrate_depth step will compare depth.npy against what
+    used to be frame 1 of the original video.
+    """
+    import av
+    in_c = av.open(input_path)
+    in_v = in_c.streams.video[0]
+    fps = in_v.average_rate
+    fps_f = float(fps)
+    audio_skip_sec = 1.0 / fps_f
+    has_audio = len(in_c.streams.audio) > 0
+
+    out_c = av.open(output_path, mode="w")
+    out_v = out_c.add_stream("h264", rate=fps)
+    out_v.width = in_v.codec_context.width
+    out_v.height = in_v.codec_context.height
+    out_v.pix_fmt = "yuv420p"
+
+    out_a = None
+    in_a = None
+    if has_audio:
+        in_a = in_c.streams.audio[0]
+        out_a = out_c.add_stream("aac", rate=in_a.codec_context.sample_rate)
+        out_a.layout = in_a.codec_context.layout
+
+    n_in = 0
+    n_out = 0
+    for i, frame in enumerate(in_c.decode(in_v)):
+        n_in += 1
+        if i == 0:
+            continue
+        frame.pts = None
+        for pkt in out_v.encode(frame):
+            out_c.mux(pkt)
+        n_out += 1
+    for pkt in out_v.encode():
+        out_c.mux(pkt)
+    in_c.close()
+
+    if has_audio:
+        in_c2 = av.open(input_path)
+        in_a2 = in_c2.streams.audio[0]
+        for frame in in_c2.decode(in_a2):
+            if frame.pts is None:
+                continue
+            t_sec = float(frame.pts * in_a2.time_base)
+            if t_sec < audio_skip_sec:
+                continue
+            frame.pts = None
+            for pkt in out_a.encode(frame):
+                out_c.mux(pkt)
+        for pkt in out_a.encode():
+            out_c.mux(pkt)
+        in_c2.close()
+
+    out_c.close()
+    log(f"truncated video: {n_in} -> {n_out} frames "
+        f"(dropped frame 0, audio offset by {audio_skip_sec*1000:.1f} ms) -> {output_path}")
+    return output_path
+
+
 def draw_points_overlay(image_path, objects, output_path):
     """Draw labeled points for multiple objects onto the image.
 
@@ -281,7 +346,16 @@ def main():
     args = ap.parse_args()
 
     capture_dir = Path(args.capture_dir).resolve()
-    video_path = str(capture_dir / "video.mp4")
+    raw_video_path = str(capture_dir / "video.mp4")
+    truncated_video_path = str(capture_dir / "video_truncated.mp4")
+
+    if not Path(truncated_video_path).exists():
+        log(f"truncating {raw_video_path} (dropping frame 0)")
+        truncate_video(raw_video_path, truncated_video_path)
+    else:
+        log(f"truncated video already exists, reusing: {truncated_video_path}")
+
+    video_path = truncated_video_path
     depth_path = str(capture_dir / "depth.npy")
     apriltag_image = str(capture_dir / "april_tag_image.png")
 
