@@ -10,10 +10,48 @@ back paths to the separated target and residual .wav files.
 
 import argparse
 import json
+import shutil
+import subprocess
 import urllib.request
 from pathlib import Path
 
 SERVER_URL = "http://127.0.0.1:8766/separate"
+
+
+def get_ffmpeg_bin():
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        return ffmpeg_bin
+    try:
+        import imageio_ffmpeg
+    except ImportError as exc:
+        raise RuntimeError(
+            "ffmpeg not found on PATH and imageio_ffmpeg is not installed; "
+            "cannot create target-audio overlay video"
+        ) from exc
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def mux_target_audio(video_path, target_audio_path, output_path):
+    """Create an MP4 using original video frames and the separated target audio."""
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        get_ffmpeg_bin(), "-y",
+        "-i", video_path,
+        "-i", target_audio_path,
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-shortest",
+        output_path,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "ffmpeg failed while creating target-audio overlay video:\n"
+            f"{proc.stderr.strip()}"
+        )
 
 
 def main():
@@ -22,6 +60,11 @@ def main():
     ap.add_argument("--mask", dest="mask_path", help=".npy file, bool [N, 1, H, W]. If omitted, uses entire video (all-zero mask).")
     ap.add_argument("--description", default="", help="text prompt for target sound")
     ap.add_argument("--output-dir", help="where to write .wav files (default: same dir as video)")
+    ap.add_argument("--target-overlay-output",
+                    help="output MP4 with original video frames and target audio "
+                         "(default: <output-dir>/<video_stem>_target_overlay.mp4)")
+    ap.add_argument("--no-target-overlay", action="store_true",
+                    help="skip writing the target-audio overlay MP4")
     args = ap.parse_args()
 
     video_path = str(Path(args.video_path).resolve())
@@ -43,6 +86,15 @@ def main():
 
     if "error" in result:
         raise RuntimeError(f"server error: {result['error']}")
+
+    if not args.no_target_overlay:
+        overlay_path = (
+            Path(args.target_overlay_output).resolve()
+            if args.target_overlay_output
+            else Path(output_dir).resolve() / f"{Path(video_path).stem}_target_overlay.mp4"
+        )
+        mux_target_audio(video_path, result["target_path"], str(overlay_path))
+        result["target_overlay_path"] = str(overlay_path)
 
     print(json.dumps(result, indent=2))
 
@@ -69,10 +121,16 @@ Options:
     --mask          .npy file, bool [N,1,H,W] (optional, default: entire video)
     --description   text prompt for the target sound (optional)
     --output-dir    where to save .wav files (default: same dir as video)
+    --target-overlay-output
+                   MP4 with original video frames and isolated target audio
+    --no-target-overlay
+                   skip writing the target-audio overlay MP4
 
 Output JSON:
     target_path    - isolated target audio
     residual_path  - everything else
+    target_overlay_path
+                   original video with isolated target audio
     sample_rate    - 48000
 
 Client only needs stdlib, no heavy dependencies.

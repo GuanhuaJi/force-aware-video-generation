@@ -26,28 +26,35 @@ http://127.0.0.1:8767/segment.
 import json
 import os
 import sys
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import imageio.v3 as iio
 import numpy as np
 import torch
 
+REPO_DIR = Path(__file__).resolve().parent
+SAM2_DIR = REPO_DIR / "third_party" / "sam2"
+# The sam2 package isn't pip-installed; expose it via sys.path so
+# `import sam2.build_sam` resolves to third_party/sam2/sam2/.
+sys.path.insert(0, str(SAM2_DIR))
+
 from hydra.core.global_hydra import GlobalHydra
 from hydra import initialize_config_dir
 from sam2.build_sam import build_sam2_video_predictor
 
-REPO_DIR = Path(__file__).resolve().parent
-SAM2_DIR = REPO_DIR / "third_party" / "sam2"
-
+# Default to SAM 2.1 checkpoint+config shipped in Grounded-SAM-2
+# (the 2.0 files are not present in this checkout).
 CHECKPOINT = os.environ.get(
-    "SAM2_CHECKPOINT", str(SAM2_DIR / "checkpoints" / "sam2_hiera_large.pt")
+    "SAM2_CHECKPOINT", str(SAM2_DIR / "checkpoints" / "sam2.1_hiera_large.pt")
 )
-MODEL_CFG = os.environ.get("SAM2_MODEL_CFG", "sam2/sam2_hiera_l.yaml")
+MODEL_CFG = os.environ.get("SAM2_MODEL_CFG", "sam2.1/sam2.1_hiera_l.yaml")
 SAM2_CONFIG_DIR = str(SAM2_DIR / "sam2" / "configs")
 HOST = "127.0.0.1"
 PORT = 8767
+MAX_CONCURRENT_REQUESTS = int(os.environ.get("SAM2_MAX_CONCURRENT_REQUESTS", 5))
 
 
 def log(msg):
@@ -152,6 +159,9 @@ def segment_video(predictor, device, video_path, points, labels, frame_idx, outp
 class Handler(BaseHTTPRequestHandler):
     predictor = None
     device = None
+    request_slots = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+    active_lock = threading.Lock()
+    active_requests = 0
 
     def do_POST(self):
         if self.path != "/segment":
@@ -159,6 +169,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length))
+        log(f"waiting for SAM2 request slot ({MAX_CONCURRENT_REQUESTS} max) ...")
+        self.request_slots.acquire()
+        with self.active_lock:
+            type(self).active_requests += 1
+            active = type(self).active_requests
+        log(f"accepted request ({active}/{MAX_CONCURRENT_REQUESTS} active)")
         try:
             points = body.get("points", None)
             labels = body.get("labels", [1] * len(points)) if points else None
@@ -184,6 +200,12 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             resp = json.dumps({"error": str(e)}).encode()
             self.send_response(500)
+        finally:
+            with self.active_lock:
+                type(self).active_requests -= 1
+                active = type(self).active_requests
+            self.request_slots.release()
+            log(f"released request slot ({active}/{MAX_CONCURRENT_REQUESTS} active)")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))
         self.end_headers()
@@ -196,9 +218,10 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     log(f"checkpoint: {CHECKPOINT}")
     log(f"CUDA available: {torch.cuda.is_available()}, device: {torch.cuda.get_device_name(0)}")
+    log(f"max concurrent requests: {MAX_CONCURRENT_REQUESTS}")
     Handler.predictor, Handler.device = load_model()
     log(f"ready on http://{HOST}:{PORT}")
-    HTTPServer((HOST, PORT), Handler).serve_forever()
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":

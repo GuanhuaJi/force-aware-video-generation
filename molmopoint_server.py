@@ -33,10 +33,15 @@ def log(msg):
 
 def load_model():
     t0 = time.time()
-    log(f"loading model weights from {CHECKPOINT} (8 shards, ~33GB) ...")
+    log(f"loading model weights from {CHECKPOINT} in bf16 (~16GB) ...")
+    # bf16 matches the checkpoint's native precision and has fp32 dynamic
+    # range. Molmo's custom head writes large-negative mask values into the
+    # logits tensor, which overflow fp16 (max ~65504) — so bf16 is required
+    # for correctness. On V100 (no bf16 tensor cores) bf16 ops run via
+    # software emulation; slower than fp16 but works and uses ~16GB.
     model = AutoModelForImageTextToText.from_pretrained(
-        CHECKPOINT, trust_remote_code=True, dtype="auto", device_map="cuda",
-        local_files_only=True,
+        CHECKPOINT, trust_remote_code=True, dtype=torch.bfloat16,
+        device_map="cuda", local_files_only=True,
     )
     log(f"model loaded in {time.time() - t0:.1f}s")
 
@@ -115,7 +120,10 @@ class Handler(BaseHTTPRequestHandler):
             resp = json.dumps({"points": points, "generated_text": text}).encode()
             self.send_response(200)
         except Exception as e:
-            resp = json.dumps({"error": str(e)}).encode()
+            import traceback
+            tb = traceback.format_exc()
+            log(f"inference error: {e}\n{tb}")
+            resp = json.dumps({"error": str(e), "traceback": tb}).encode()
             self.send_response(500)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))

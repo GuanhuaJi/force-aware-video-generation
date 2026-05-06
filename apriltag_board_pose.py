@@ -99,12 +99,12 @@ def invert_transform(T):
     return make_transform(r.T, -r.T @ t)
 
 
-def draw_axes(img, origin, rot, scale, thickness=2):
+def draw_axes(img, origin, rot, scale, camera_matrix, thickness=2):
     pts3d = np.array([origin,
                       origin + rot[:, 0] * scale,
                       origin + rot[:, 1] * scale,
                       origin + rot[:, 2] * scale])
-    pts2d, _ = cv2.projectPoints(pts3d, np.zeros(3), np.zeros(3), K, np.zeros(4))
+    pts2d, _ = cv2.projectPoints(pts3d, np.zeros(3), np.zeros(3), camera_matrix, np.zeros(4))
     pts2d = pts2d.reshape(-1, 2).round().astype(int)
     o = tuple(pts2d[0])
     cv2.line(img, o, tuple(pts2d[1]), (0, 0, 255), thickness, cv2.LINE_AA)
@@ -115,7 +115,20 @@ def draw_axes(img, origin, rot, scale, thickness=2):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("image")
+    ap.add_argument("--fx", type=float, default=FX)
+    ap.add_argument("--fy", type=float, default=FY)
+    ap.add_argument("--cx", type=float, default=CX)
+    ap.add_argument("--cy", type=float, default=CY)
+    ap.add_argument("--robot-offset-m", type=float, default=ROBOT_OFFSET_M,
+                    help="meters from board center along +Z to the robot base "
+                         f"origin (default {ROBOT_OFFSET_M}).")
     args = ap.parse_args()
+    robot_offset_m = args.robot_offset_m
+    camera_params = (args.fx, args.fy, args.cx, args.cy)
+    camera_matrix = np.array(
+        [[args.fx, 0, args.cx], [0, args.fy, args.cy], [0, 0, 1]],
+        dtype=np.float64,
+    )
 
     image_path = Path(args.image)
     img = cv2.imread(str(image_path))
@@ -126,11 +139,31 @@ def main():
     detector = Detector(families=FAMILY, quad_decimate=1.0, quad_sigma=0.0,
                         refine_edges=1, decode_sharpening=0.25)
     detections = detector.detect(gray, estimate_tag_pose=True,
-                                 camera_params=(FX, FY, CX, CY), tag_size=TAG_SIZE)
+                                 camera_params=camera_params, tag_size=TAG_SIZE)
+    fallback_scale = 1.0
+    if len(detections) < 3:
+        # Tiny tags relative to image — retry on 3x-upscaled + CLAHE'd image.
+        # Pose comes back already in metric / camera frame because we feed
+        # the detector intrinsics scaled by the same factor; only `corners`
+        # are in upscaled pixel space and need rescaling before drawing.
+        print(f"detected {len(detections)} tag(s) on native image — "
+              f"retrying with 3x upscale + CLAHE",
+              file=sys.stderr, flush=True)
+        fallback_scale = 3.0
+        H, W = gray.shape
+        gray_up = cv2.resize(gray, (W * 3, H * 3), interpolation=cv2.INTER_CUBIC)
+        gray_up = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray_up)
+        detections = detector.detect(
+            gray_up, estimate_tag_pose=True,
+            camera_params=(args.fx * fallback_scale, args.fy * fallback_scale,
+                           args.cx * fallback_scale, args.cy * fallback_scale),
+            tag_size=TAG_SIZE,
+        )
     detected_ids = sorted(d.tag_id for d in detections)
     # To stderr so we don't pollute the JSON-on-stdout contract that
     # pipeline.py's wrapper relies on.
-    print(f"detected {len(detections)} tag(s): ids={detected_ids}",
+    print(f"detected {len(detections)} tag(s): ids={detected_ids}"
+          + (f"  (fallback scale={fallback_scale}x)" if fallback_scale != 1.0 else ""),
           file=sys.stderr, flush=True)
 
     # Recover board pose using whichever tags were actually seen. Uses the
@@ -141,7 +174,7 @@ def main():
     R_board_pos, board_center = fit_board_pose(detections)
     rots = [np.asarray(d.pose_R) for d in detections]
     board_r_display = tag_to_display(average_rotation(rots))
-    robot_center = board_center - board_r_display[:, 2] * ROBOT_OFFSET_M
+    robot_center = board_center - board_r_display[:, 2] * robot_offset_m
     robot_r = display_to_robot(board_r_display)
 
     T_camera_robot = make_transform(robot_r, robot_center)
@@ -149,11 +182,12 @@ def main():
 
     vis = img.copy()
     for d in detections:
-        cv2.polylines(vis, [np.asarray(d.corners, dtype=np.int32)], True, (0, 255, 0), 2)
+        cv2.polylines(vis, [(np.asarray(d.corners) / fallback_scale).astype(np.int32)],
+                      True, (0, 255, 0), 2)
         draw_axes(vis, np.asarray(d.pose_t).reshape(3),
-                  tag_to_display(np.asarray(d.pose_R)), TAG_SIZE * 0.5)
-    draw_axes(vis, board_center, board_r_display, TAG_SIZE * 0.6, 3)
-    draw_axes(vis, robot_center, robot_r, TAG_SIZE * 0.75, 3)
+                  tag_to_display(np.asarray(d.pose_R)), TAG_SIZE * 0.5, camera_matrix)
+    draw_axes(vis, board_center, board_r_display, TAG_SIZE * 0.6, camera_matrix, 3)
+    draw_axes(vis, robot_center, robot_r, TAG_SIZE * 0.75, camera_matrix, 3)
 
     out_json = image_path.with_name(f"{image_path.stem}_T_robot_camera.json")
     out_overlay = image_path.with_name(f"{image_path.stem}_overlay.png")

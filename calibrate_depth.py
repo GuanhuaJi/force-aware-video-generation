@@ -30,15 +30,30 @@ def main():
     ap.add_argument("--depth-gt", required=True, help="ground truth depth .npy (original resolution)")
     ap.add_argument("--output", required=True, help="output calibrated .npz")
     ap.add_argument("--vis-output", required=True, help="output visualization .png")
+    ap.add_argument("--diff-output", default=None,
+                    help="optional standalone calibrated-vs-GT first-frame difference visualization .png")
     ap.add_argument("--fx", type=float, default=897.8701171875)
     ap.add_argument("--fy", type=float, default=898.3770141601562)
     ap.add_argument("--cx", type=float, default=656.6795654296875)
     ap.add_argument("--cy", type=float, default=374.52691650390625)
     ap.add_argument("--max-depth", type=float, default=1.0, help="only fit within this depth range (meters)")
+    ap.add_argument(
+        "--calibration-mask",
+        default=None,
+        help=(
+            "optional .npz/.npy mask whose first frame defines the fitting "
+            "region. The existing global valid-depth region is used when omitted."
+        ),
+    )
     ap.add_argument("--vertical-tilt", action="store_true",
                     help="fit offset as a linear function of pixel row v: "
                          "d_gt = a*d_est + b0 + b1*v. Corrects the common monocular "
                          "depth tilt where top-of-image is biased farther than bottom.")
+    ap.add_argument(
+        "--median-scale-only",
+        action="store_true",
+        help="calibrate with median(depth_gt / depth_est) only; apply that one scale to all pixels and coords.",
+    )
     args = ap.parse_args()
 
     # --- Load data ---
@@ -76,7 +91,31 @@ def main():
 
     # Only use pixels where both are valid AND within max_depth
     valid = (d_gt_0 > 0) & (d_est_0 > 0) & (d_gt_0 <= args.max_depth)
+    if args.calibration_mask:
+        mask_path = Path(args.calibration_mask)
+        if mask_path.suffix == ".npz":
+            mask_data = np.load(mask_path)["mask"]
+        else:
+            mask_data = np.load(mask_path)
+        mask_0 = np.asarray(mask_data[0]).squeeze().astype(bool)
+        if mask_0.shape != (H_orig, W_orig):
+            raise ValueError(
+                f"calibration mask first-frame shape {mask_0.shape} does not "
+                f"match GT depth shape {(H_orig, W_orig)}"
+            )
+        mask_resized = cv2.resize(
+            mask_0.astype(np.float32),
+            (W_inf, H_inf),
+            interpolation=cv2.INTER_NEAREST,
+        ) > 0.5
+        valid &= mask_resized
+        print(
+            f"Calibration mask: {args.calibration_mask} "
+            f"({mask_resized.sum()} pixels at inference res)"
+        )
     print(f"Fitting within {args.max_depth}m: {valid.sum()} pixels ({valid.sum()/valid.size*100:.1f}%)")
+    if valid.sum() == 0:
+        raise RuntimeError("No valid pixels available for depth calibration")
 
     d_est_valid = d_est_0[valid].flatten()
     d_gt_valid = d_gt_0[valid].flatten()
@@ -86,14 +125,25 @@ def main():
     vs_grid = np.broadcast_to(np.arange(H_inf, dtype=np.float32)[:, None],
                               (H_inf, W_inf))
 
-    # RANSAC-robust linear fit
-    ransac = RANSACRegressor(
-        residual_threshold=0.02,  # 2cm inlier threshold
-        min_samples=0.5,
-        max_trials=1000,
-        random_state=42,
-    )
-    if args.vertical_tilt:
+    if args.median_scale_only:
+        ratios = d_gt_valid / d_est_valid
+        ratios = ratios[np.isfinite(ratios) & (ratios > 0)]
+        if len(ratios) == 0:
+            raise RuntimeError("No valid positive depth ratios for median-scale calibration")
+        scale = float(np.median(ratios))
+        offset = 0.0
+        b1 = 0.0
+        inlier_ratio = 1.0
+        print(f"Calibration (median scale only): scale={scale:.6f}, offset=0.000000")
+    else:
+        # RANSAC-robust linear fit
+        ransac = RANSACRegressor(
+            residual_threshold=0.02,  # 2cm inlier threshold
+            min_samples=0.5,
+            max_trials=1000,
+            random_state=42,
+        )
+    if args.vertical_tilt and not args.median_scale_only:
         # Model: d_gt = a * d_est + b0 + b1 * v
         v_valid = vs_grid[valid].flatten()
         X = np.stack([d_est_valid, v_valid], axis=1)  # (N, 2)
@@ -106,7 +156,7 @@ def main():
         inlier_ratio = ransac.inlier_mask_.mean()
         print(f"Calibration (RANSAC, vertical-tilt): "
               f"a={a:.6f}, b0={b0:.6f}, b1={b1:.6f} m/pixel, inlier={inlier_ratio:.1%}")
-    else:
+    elif not args.median_scale_only:
         # Model: d_gt = scale * d_est + offset (original behavior)
         ransac.fit(d_est_valid.reshape(-1, 1), d_gt_valid)
         scale = float(ransac.estimator_.coef_[0])
@@ -116,7 +166,9 @@ def main():
         print(f"Calibration (RANSAC): scale={scale:.6f}, offset={offset:.6f}, inlier={inlier_ratio:.1%}")
 
     # --- Apply calibration to all depths ---
-    if args.vertical_tilt:
+    if args.median_scale_only:
+        depths_cal = scale * depths_est
+    elif args.vertical_tilt:
         # depth_cal[t, v, u] = a * depth_est[t, v, u] + b0 + b1 * v
         depths_cal = scale * depths_est + offset + b1 * vs_grid[None, :, :]
     else:
@@ -138,7 +190,9 @@ def main():
     #   coord_new = coord_old * depth_new / z
     depth_per_point = coords[:, :, 2:3]  # (T, N, 1)
     safe_depth = np.where(np.abs(depth_per_point) > 1e-6, depth_per_point, 1e-6)
-    if args.vertical_tilt:
+    if args.median_scale_only:
+        coords_cal = coords * scale
+    elif args.vertical_tilt:
         cy_inf = float(K_real[1, 2])
         fy_inf = float(K_real[1, 1])
         v_per_point = cy_inf + fy_inf * coords[:, :, 1:2] / safe_depth  # (T, N, 1)
@@ -150,9 +204,11 @@ def main():
     print(f"Coords before: z=[{coords[0,:,2].min():.4f}, {coords[0,:,2].max():.4f}]")
     print(f"Coords after:  z=[{coords_cal[0,:,2].min():.4f}, {coords_cal[0,:,2].max():.4f}]")
 
-    # --- Compute difference map for visualization (only within max_depth) ---
+    # --- Compute first-frame difference map for visualization (only within max_depth) ---
     d_cal_0 = depths_cal[0]
     vis_mask = valid  # only pixels within max_depth that were used for fitting
+    # Convention: calibrated - actual. Negative means calibrated depth is closer
+    # than the real sensor depth; positive means calibrated depth is farther.
     diff = np.where(vis_mask, d_cal_0 - d_gt_0, np.nan)  # in meters
 
     # --- Save calibrated result ---
@@ -190,15 +246,16 @@ def main():
     axes[0, 1].set_title(f"Calibrated Est. Depth (s={scale:.3f}, o={offset:.3f})")
     plt.colorbar(im1, ax=axes[0, 1], fraction=0.046, label="meters")
 
-    # Bottom left: Difference (calibrated - GT)
-    cmap_diff = plt.cm.RdBu_r.copy()
+    # Bottom left: Difference (calibrated - GT). RdBu maps negative values
+    # to red and positive values to blue, with white centered at zero.
+    cmap_diff = plt.cm.RdBu.copy()
     cmap_diff.set_bad("white")
     abs_vals = np.abs(diff[~np.isnan(diff)])
     vmax = np.percentile(abs_vals, 95) if len(abs_vals) > 0 else 0.1
-    im2 = axes[1, 0].imshow(diff, cmap=cmap_diff, vmin=-vmax, vmax=vmax)
-    axes[1, 0].set_title("Difference: Calibrated - GT\nRed=farther, Blue=closer")
+    im2 = axes[1, 0].imshow(diff * 100, cmap=cmap_diff, vmin=-vmax * 100, vmax=vmax * 100)
+    axes[1, 0].set_title("Difference: Calibrated - Actual\nRed=negative, Blue=positive")
     cbar2 = plt.colorbar(im2, ax=axes[1, 0], fraction=0.046)
-    cbar2.set_label("meters")
+    cbar2.set_label("cm")
 
     # Bottom right: Absolute error histogram
     abs_err = abs_vals
@@ -212,7 +269,10 @@ def main():
     axes[1, 1].set_title(f"Error Distribution (<{args.max_depth}m)")
     axes[1, 1].legend()
 
-    if args.vertical_tilt:
+    if args.median_scale_only:
+        title = (f"Depth Calibration (median scale only, fit within {args.max_depth}m): "
+                 f"scale={scale:.4f}")
+    elif args.vertical_tilt:
         title = (f"Depth Calibration with vertical tilt (<{args.max_depth}m): "
                  f"a={scale:.4f}, b0={offset:.4f}m, b1={b1*1000:.3f}mm/pixel")
     else:
@@ -226,10 +286,37 @@ def main():
     plt.savefig(vis_path, dpi=150, bbox_inches="tight")
     print(f"Saved visualization -> {vis_path}")
 
+    if args.diff_output:
+        diff_vis_path = Path(args.diff_output)
+        diff_vis_path.parent.mkdir(parents=True, exist_ok=True)
+        fig_diff, ax_diff = plt.subplots(figsize=(12, 7))
+        fig_diff.patch.set_facecolor("white")
+        im_diff = ax_diff.imshow(
+            diff * 100,
+            cmap=cmap_diff,
+            vmin=-vmax * 100,
+            vmax=vmax * 100,
+        )
+        ax_diff.set_title(
+            "First Frame Depth Difference: Calibrated - Actual\n"
+            "red = negative, white = 0, blue = positive"
+        )
+        ax_diff.axis("off")
+        cbar_diff = plt.colorbar(im_diff, ax=ax_diff, fraction=0.035, pad=0.02)
+        cbar_diff.set_label("difference (cm)")
+        plt.tight_layout()
+        fig_diff.savefig(diff_vis_path, dpi=150, bbox_inches="tight")
+        plt.close(fig_diff)
+        print(f"Saved difference visualization -> {diff_vis_path}")
+
     # Print summary stats
     print(f"\n--- Calibration Summary ---")
-    print(f"  method:       RANSAC (2cm inlier threshold)"
-          f"{' + vertical tilt' if args.vertical_tilt else ''}")
+    method = (
+        "median scale only"
+        if args.median_scale_only
+        else f"RANSAC (2cm inlier threshold){' + vertical tilt' if args.vertical_tilt else ''}"
+    )
+    print(f"  method:       {method}")
     print(f"  scale (a):    {scale:.6f}")
     print(f"  offset (b0):  {offset:.6f} m")
     if args.vertical_tilt:

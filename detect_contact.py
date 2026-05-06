@@ -47,11 +47,13 @@ def main():
     ap.add_argument("--video", required=True, help="original video.mp4")
     ap.add_argument("--output", required=True, help="output contact .npz")
     ap.add_argument("--overlay-output", required=True, help="output overlay .mp4")
+    ap.add_argument("--plot-output", default=None,
+                    help="optional path for per-frame contact-stats plot .png")
     ap.add_argument("--subsample-factor", type=int, default=6)
     ap.add_argument("--dilate-px", type=int, default=10, help="2D mask dilation in pixels")
-    ap.add_argument("--contact-dist", type=float, default=0.003, help="contact threshold (m)")
+    ap.add_argument("--contact-dist", type=float, default=0.01, help="contact threshold (m)")
     ap.add_argument("--normal-dist", type=float, default=0.01, help="normal computation threshold (m)")
-    ap.add_argument("--min-pairs", type=int, default=35, help="min pairs for contact")
+    ap.add_argument("--min-pairs", type=int, default=600, help="min pairs for contact")
     args = ap.parse_args()
 
     # --- Load data ---
@@ -175,6 +177,36 @@ def main():
         contact_mean_distances=contact_mean_distances,
     )
     print(f"Saved contact data -> {output_path}")
+
+    # --- Per-frame contact-stats plot (optional) ---
+    if args.plot_output:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        frames_orig = np.arange(T) * args.subsample_factor
+        fig, axes = plt.subplots(2, 1, figsize=(11, 6), sharex=True)
+        axes[0].fill_between(frames_orig, contact_pair_counts,
+                             where=contact_flags, color="C3", alpha=0.25,
+                             step="mid")
+        axes[0].plot(frames_orig, contact_pair_counts, "o-", color="C3", markersize=4)
+        axes[0].set_ylabel("# contact pairs")
+        axes[0].set_title(f"Object A <-> Object B contact stats "
+                          f"(T={T} subsampled, sub={args.subsample_factor})")
+        axes[0].grid(True, alpha=0.3)
+        axes[0].axhline(0, color="k", lw=0.5)
+        md_plot = np.where(contact_flags, contact_mean_distances * 100.0, np.nan)
+        axes[1].plot(frames_orig, md_plot, "s-", color="C0", markersize=4,
+                     label="mean pair distance (contact frames)")
+        axes[1].set_ylabel("mean pair dist (cm)")
+        axes[1].set_xlabel("original frame index")
+        axes[1].grid(True, alpha=0.3)
+        axes[1].legend()
+        plot_path = Path(args.plot_output)
+        plot_path.parent.mkdir(parents=True, exist_ok=True)
+        plt.tight_layout()
+        plt.savefig(plot_path, dpi=120)
+        plt.close(fig)
+        print(f"Saved contact stats plot -> {plot_path}")
 
     # --- Overlay video ---
     arrow_len_3d = 0.05  # 5cm arrow in 3D (unit normal scaled)

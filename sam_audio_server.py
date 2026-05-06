@@ -26,10 +26,10 @@ from pathlib import Path
 import numpy as np
 import torch
 import torchaudio
-from torchcodec.decoders import VideoDecoder
+from torchcodec.decoders import AudioDecoder, VideoDecoder
 from sam_audio import SAMAudio, SAMAudioProcessor
 
-CHECKPOINT = os.environ.get("SAM_AUDIO_MODEL", "facebook/sam-audio-large")
+CHECKPOINT = os.environ.get("SAM_AUDIO_MODEL", "facebook/sam-audio-large-tv")
 HOST = "127.0.0.1"
 PORT = 8766
 
@@ -42,8 +42,13 @@ def load_model():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     t0 = time.time()
-    log(f"loading model from {CHECKPOINT} ...")
-    model = SAMAudio.from_pretrained(CHECKPOINT).to(device).eval()
+    log(f"loading model from {CHECKPOINT} in bf16 ...")
+    # fp32 weights are ~30GB which doesn't fit on a V100-32GB after activations.
+    # Cast to bf16 on CPU (halves to ~15GB) before moving to GPU. bf16 keeps
+    # fp32 dynamic range — safer than fp16 for diffusion-style separators.
+    # On V100 bf16 ops run via software emulation (slower than fp16 tensor
+    # cores) but memory is the hard constraint, not speed.
+    model = SAMAudio.from_pretrained(CHECKPOINT).to(dtype=torch.bfloat16).to(device).eval()
     log(f"model loaded in {time.time() - t0:.1f}s")
 
     t1 = time.time()
@@ -64,6 +69,17 @@ def separate(model, processor, device, video_path, mask_path, description, outpu
     frames = decoder[:]
     log(f"video: {frames.shape}, {time.time() - t0:.1f}s")
 
+    # Pre-decode the audio track from the mp4 and pass as a tensor.
+    # The processor otherwise falls back to torchaudio.load, whose default
+    # libsndfile backend doesn't understand mp4 containers.
+    audio_samples = AudioDecoder(video_path).get_all_samples()
+    audio_tensor = audio_samples.data  # (channels, samples), float32
+    if audio_samples.sample_rate != processor.audio_sampling_rate:
+        audio_tensor = torchaudio.functional.resample(
+            audio_tensor, audio_samples.sample_rate, processor.audio_sampling_rate,
+        )
+    log(f"audio: {tuple(audio_tensor.shape)} @ {processor.audio_sampling_rate}Hz")
+
     # Build inputs
     if mask_path:
         # Load mask and apply (visual prompting)
@@ -74,21 +90,22 @@ def separate(model, processor, device, video_path, mask_path, description, outpu
         log(f"mask: {mask.shape}")
         masked_videos = processor.mask_videos([frames], [mask])
         inputs = processor(
-            audios=[video_path],
+            audios=[audio_tensor],
             descriptions=[description or ""],
             masked_videos=masked_videos,
         ).to(device)
     else:
         # Text-only prompting
         inputs = processor(
-            audios=[video_path],
+            audios=[audio_tensor],
             descriptions=[description or ""],
         ).to(device)
     log(f"inputs ready, {time.time() - t0:.1f}s")
 
-    # Inference (same as official example)
+    # Inference (same as official example). autocast to bf16 so fp32 inputs
+    # coming out of the processor match the bf16 model weights.
     t1 = time.time()
-    with torch.inference_mode():
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
         result = model.separate(inputs)
     log(f"separation done in {time.time() - t1:.1f}s")
 
@@ -99,8 +116,9 @@ def separate(model, processor, device, video_path, mask_path, description, outpu
     stem = Path(video_path).stem
     target_path = str(out / f"{stem}_target.wav")
     residual_path = str(out / f"{stem}_residual.wav")
-    torchaudio.save(target_path, result.target[0].cpu().unsqueeze(0), sample_rate)
-    torchaudio.save(residual_path, result.residual[0].cpu().unsqueeze(0), sample_rate)
+    # torchaudio.save doesn't support bf16; cast to fp32 before writing.
+    torchaudio.save(target_path, result.target[0].float().cpu().unsqueeze(0), sample_rate)
+    torchaudio.save(residual_path, result.residual[0].float().cpu().unsqueeze(0), sample_rate)
     log(f"saved: {target_path}, {residual_path} (total {time.time() - t0:.1f}s)")
 
     return target_path, residual_path, sample_rate

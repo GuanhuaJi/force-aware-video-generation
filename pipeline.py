@@ -11,8 +11,8 @@ Usage:
 """
 
 import argparse
-import atexit
 import json
+import os
 import pickle
 import socket
 import subprocess
@@ -22,21 +22,31 @@ import urllib.request
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent
+DEFAULT_CONTACT_CONFIG = REPO_DIR / "contact_config.json"
 
 import imageio.v3 as iio
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 
+# Toggle the SAM-Audio target-audio separation stage.
+# When False: step 11 (sam_audio) is skipped, and step 12 (loudness) is
+# computed on the original video's full audio track instead of a separated
+# target wav.
+USE_SAM_AUDIO = True
+
+# GPU index for all subprocesses this pipeline spawns (tapip3d, gripper_det,
+# calibrate_depth, contact, transform, loudness, etc.). Defaults to 2 so the
+# pipeline doesn't contend with the servers: molmopoint+sam2 on GPU 0 and
+# sam-audio on GPU 1. Child processes inherit CUDA_VISIBLE_DEVICES.
+GPU = int(os.environ.get("GPU", 2))
+os.environ["CUDA_VISIBLE_DEVICES"] = str(GPU)
+
 MOLMOPOINT_URL = "http://127.0.0.1:8765/infer"
 MOLMOPOINT_SHUTDOWN_URL = "http://127.0.0.1:8765/shutdown"
 SAM_AUDIO_URL = "http://127.0.0.1:8766/separate"
 SAM_AUDIO_SHUTDOWN_URL = "http://127.0.0.1:8766/shutdown"
 SAM2_URL = "http://127.0.0.1:8767/segment"
-
-ENVS_ROOT = Path("/home/envs")
-SAM_AUDIO_PY = ENVS_ROOT / "sam-audio" / "bin" / "python"
-SAM_AUDIO_SERVER = REPO_DIR / "sam_audio_server.py"
 
 
 def log(msg):
@@ -77,64 +87,87 @@ def shutdown_server(url, name, wait_port=None, timeout=30):
         log(f"  WARNING: {name} port {wait_port} still open after {timeout}s")
 
 
-def spawn_sam_audio_server():
-    """Spawn sam_audio_server.py as a subprocess (non-blocking). Returns the
-    Popen handle, or None if a server is already listening on 8766. Registers
-    an atexit hook to kill it if the pipeline crashes. Does NOT wait for the
-    model to finish loading — call wait_sam_audio_ready() before hitting it."""
-    if _port_open("127.0.0.1", 8766):
-        log("  sam-audio already running on :8766 — reusing")
-        return None
-    if not SAM_AUDIO_PY.is_file():
-        raise FileNotFoundError(f"sam-audio python not found: {SAM_AUDIO_PY}")
-    log(f"  spawning sam-audio server ({SAM_AUDIO_PY}), loading in background ...")
-    proc = subprocess.Popen(
-        [str(SAM_AUDIO_PY), str(SAM_AUDIO_SERVER)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-
-    def _kill_on_exit():
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                proc.kill()
-    atexit.register(_kill_on_exit)
-    return proc
-
-
-def wait_sam_audio_ready(proc=None, timeout=600):
-    """Block until port 8766 accepts connections, or proc has exited, or timeout."""
-    if _port_open("127.0.0.1", 8766):
-        log("  sam-audio already ready")
-        return
-    t0 = time.time()
-    deadline = t0 + timeout
-    while time.time() < deadline:
-        if proc is not None and proc.poll() is not None:
-            raise RuntimeError(
-                f"sam-audio exited during startup (code {proc.returncode})")
-        if _port_open("127.0.0.1", 8766):
-            log(f"  sam-audio ready on :8766 (after {int(time.time() - t0)}s wait)")
-            return
-        time.sleep(2)
-    raise TimeoutError(f"sam-audio did not become ready within {timeout}s")
-
-
-def launch_sam_audio_server(timeout=600):
-    """Backward-compatible helper: spawn + block until ready."""
-    proc = spawn_sam_audio_server()
-    wait_sam_audio_ready(proc, timeout=timeout)
-    return proc
-
-
 def extract_first_frame(video_path, output_path):
     """Extract the first frame from a video."""
     frame = iio.imread(video_path, index=0, plugin="pyav")
     Image.fromarray(frame).save(output_path)
     log(f"first frame -> {output_path}")
     return output_path
+
+
+def ensure_capture_video_name(capture_dir):
+    video_path = capture_dir / "video.mp4"
+    if video_path.exists():
+        return str(video_path)
+
+    mp4_files = sorted(
+        p for p in capture_dir.glob("*.mp4")
+        if p.is_file() and p.name != "video_trimmed.mp4"
+    )
+    if len(mp4_files) == 1:
+        src = mp4_files[0]
+        src.rename(video_path)
+        log(f"renamed input video {src.name} -> video.mp4")
+        return str(video_path)
+    if len(mp4_files) == 0:
+        raise FileNotFoundError(
+            f"{video_path} not found and no alternative .mp4 file exists in {capture_dir}"
+        )
+    raise RuntimeError(
+        f"{video_path} not found and multiple .mp4 files exist in {capture_dir}: "
+        f"{[p.name for p in mp4_files]}. Rename the intended input to video.mp4."
+    )
+
+
+def trim_first_video_frame(src_path, dst_path):
+    """Drop frame 0 of the input video (and the matching audio duration).
+
+    Many captures show a visible jitter between original frame 0 and 1.
+    Trimming the very first frame at the source removes the jitter while
+    keeping every later frame intact — far less data loss than dropping
+    a whole subsampled chunk later.
+
+    Cached: skips the ffmpeg call if dst exists and is at least as new as
+    src. Returns the dst path so callers can swap their video_path.
+    """
+    src = Path(src_path)
+    dst = Path(dst_path)
+    if not src.exists():
+        raise FileNotFoundError(src)
+    if dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime:
+        log(f"trim_first_frame: cached -> {dst}")
+        return str(dst)
+
+    import av as _av
+    with _av.open(str(src)) as _container:
+        fps = float(_container.streams.video[0].average_rate)
+    one_frame_sec = 1.0 / fps
+
+    log(f"trim_first_frame: dropping frame 0 ({one_frame_sec*1000:.2f} ms "
+        f"@ {fps:.2f} fps) -> {dst}")
+    # Use the ffmpeg binary that ships with imageio-ffmpeg (already a
+    # transitive dep). Avoids relying on PATH.
+    import imageio_ffmpeg as _iio_ff
+    ffmpeg_bin = _iio_ff.get_ffmpeg_exe()
+    # Output-side -ss seeks both video and audio together to roughly the
+    # end-of-frame-0 timestamp; with -copyts kept off ffmpeg also resets
+    # PTS to start at 0. Slightly under one frame's worth so we land
+    # *inside* frame 1's display window (frame-accurate decode).
+    seek_sec = one_frame_sec * 0.5
+    cmd = [
+        ffmpeg_bin, "-y",
+        "-i", str(src),
+        "-ss", f"{seek_sec}",
+        "-c:v", "libx264",
+        "-c:a", "aac",
+        "-fps_mode", "passthrough",  # preserve VFR frame timing
+        "-loglevel", "error",
+        str(dst),
+    ]
+    result = subprocess.run(cmd)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg trim failed (exit {result.returncode})")
+    return str(dst)
 
 
 def draw_points_overlay(image_path, objects, output_path):
@@ -174,8 +207,18 @@ def call_molmopoint(image_path, prompt):
     req = urllib.request.Request(
         MOLMOPOINT_URL, data=payload, headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req) as resp:
-        result = json.loads(resp.read())
+    try:
+        with urllib.request.urlopen(req) as resp:
+            result = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        try:
+            err = json.loads(body)
+            msg = err.get("error", body)
+            tb = err.get("traceback", "")
+            raise RuntimeError(f"molmopoint server error: {msg}\n{tb}") from e
+        except json.JSONDecodeError:
+            raise RuntimeError(f"molmopoint server error ({e.code}): {body}") from e
     if "error" in result:
         raise RuntimeError(f"molmopoint error: {result['error']}")
     return result["points"]
@@ -198,6 +241,36 @@ def call_sam2(video_path, points, output_path, labels=None, frame_idx=0):
     if "error" in result:
         raise RuntimeError(f"sam2 error: {result['error']}")
     return result
+
+
+def call_sam2_per_point_union(video_path, points, output_path,
+                              labels=None, frame_idx=0):
+    """Run SAM2 once per input point, then union the resulting masks.
+
+    Feeding multiple points to SAM2 in one call sometimes blends them into
+    a single weird mask (e.g. when MolmoPoint returns one point per gripper
+    instance). Running per-point and OR-ing the results sidesteps that.
+    Falls back to a single call when there is only one point. Per-point
+    intermediate masks are saved next to output_path with a `_pt{i}` suffix
+    for inspection.
+    """
+    if len(points) <= 1:
+        return call_sam2(video_path, points, output_path,
+                         labels=labels, frame_idx=frame_idx)
+    out = Path(output_path)
+    log(f"  multiple points ({len(points)}) -> per-point SAM2 then union")
+    union = None
+    last = None
+    for i, pt in enumerate(points):
+        tmp = str(out.with_name(f"{out.stem}_pt{i}{out.suffix}"))
+        lbl = [labels[i]] if labels is not None else [1]
+        last = call_sam2(video_path, [pt], tmp, labels=lbl, frame_idx=frame_idx)
+        m = np.load(tmp)["mask"]
+        union = m if union is None else np.logical_or(union, m)
+        log(f"    point {i+1}/{len(points)} -> {tmp} ({int(m.sum())} px)")
+    np.savez(str(out), mask=union)
+    log(f"  union -> {out} ({int(union.sum())} px)")
+    return last
 
 
 def call_sam2_box(video_path, box, output_path, frame_idx=0):
@@ -253,9 +326,56 @@ def call_sam_audio(video_path, description, mask_path="", output_dir=""):
     return result
 
 
+def sam_audio_cache_matches(meta_path, description, mask_choice):
+    try:
+        meta = json.loads(Path(meta_path).read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    return (
+        meta.get("description") == description
+        and meta.get("mask_choice") == mask_choice
+    )
+
+
+def loudness_cache_matches(meta_path, audio_source, sam_audio_enabled):
+    try:
+        meta = json.loads(Path(meta_path).read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    return (
+        meta.get("audio_source") == audio_source
+        and bool(meta.get("sam_audio_enabled")) == bool(sam_audio_enabled)
+    )
+
+
+def load_contact_config(config_path):
+    defaults = {
+        "contact_dist_m": 0.003,
+        "min_pairs": 300,
+    }
+    path = Path(config_path)
+    if not path.exists():
+        if path == DEFAULT_CONTACT_CONFIG:
+            return defaults
+        raise FileNotFoundError(f"contact config not found: {path}")
+    cfg = json.loads(path.read_text())
+    contact_dist_m = cfg.get("contact_dist_m", cfg.get("contact-dist", defaults["contact_dist_m"]))
+    min_pairs = cfg.get("min_pairs", cfg.get("min-pairs", defaults["min_pairs"]))
+    contact_dist_m = float(contact_dist_m)
+    min_pairs = int(min_pairs)
+    if contact_dist_m <= 0:
+        raise ValueError(f"contact_dist_m must be > 0, got {contact_dist_m}")
+    if min_pairs < 0:
+        raise ValueError(f"min_pairs must be >= 0, got {min_pairs}")
+    return {
+        "contact_dist_m": contact_dist_m,
+        "min_pairs": min_pairs,
+    }
+
+
 STEPS = ["extract_frame", "molmopoint", "overlay", "sam2", "gripper", "tapip3d",
          "calibrate", "gripper_pose", "contact", "base_transform",
-         "sam_audio", "loudness", "assemble_pkl"]
+         "open_close", "sam_audio", "loudness", "assemble_pkl"]
 
 
 def main():
@@ -267,21 +387,44 @@ def main():
                     help=f"resume from this step: {STEPS}")
     ap.add_argument("--subsample-factor", type=int, default=6, help="TAPIP3D: keep every Nth frame")
     ap.add_argument("--grid-spacing", type=int, default=8, help="TAPIP3D: sample every Nth pixel in mask")
-    ap.add_argument("--sam-audio-description",
+    ap.add_argument("--contact-config", default=str(DEFAULT_CONTACT_CONFIG),
+                    help="JSON file with contact_dist_m and min_pairs")
+    ap.add_argument("--sam-audio-description", "--sam-audio-prompt",
+                    dest="sam_audio_description",
                     help="text prompt for SAM-Audio (default: 'the sound of {object_a} and {object_b}')")
     ap.add_argument("--sam-audio-mask",
                     choices=["none", "object_a", "object_b", "gripper", "union"],
                     default="union",
                     help="which SAM2 mask to use for visual prompting in sam-audio. "
                          "'union' = object_a ∪ object_b ∪ gripper (default).")
+    ap.add_argument("--no-sam-audio", action="store_true",
+                    help="skip SAM-Audio separation and analyze the original video audio")
+    ap.add_argument(
+        "--calibration-mode",
+        choices=["gripper_mask_scale_offset", "global"],
+        default="gripper_mask_scale_offset",
+        help=(
+            "depth calibration strategy. Default fits one scale+offset using "
+            "only the gripper mask region; 'global' keeps the previous global "
+            "valid-depth region and honors --vertical-tilt."
+        ),
+    )
     ap.add_argument("--vertical-tilt", action="store_true",
                     help="pass --vertical-tilt to calibrate_depth (fits a "
                          "v-linear offset so top-biased-far / bottom-biased-near "
                          "tilt in monocular depth is removed).")
     args = ap.parse_args()
+    sam_audio_enabled = USE_SAM_AUDIO and not args.no_sam_audio
+    contact_cfg = load_contact_config(args.contact_config)
 
     capture_dir = Path(args.capture_dir).resolve()
-    video_path = str(capture_dir / "video.mp4")
+    input_video_path = ensure_capture_video_name(capture_dir)
+    # Drop frame 0 of the source video right at the top — every later step
+    # then operates on the trimmed copy and stays oblivious to the trim.
+    video_path = trim_first_video_frame(
+        input_video_path,
+        str(capture_dir / "video_trimmed.mp4"),
+    )
     depth_path = str(capture_dir / "depth.npy")
     apriltag_image = str(capture_dir / "april_tag_image.png")
 
@@ -309,6 +452,11 @@ def main():
     mask_a_path = str(masks_dir / "object_a.npz")
     mask_b_path = str(masks_dir / "object_b.npz")
     mask_gripper_path = str(masks_dir / "gripper.npz")
+    # Per-point object_a masks. Only exist when MolmoPoint returns >1 point
+    # for object_a; used as the two halves of the gripper for open/close
+    # detection (step 11).
+    mask_a_pt0_path = str(masks_dir / "object_a_pt0.npz")
+    mask_a_pt1_path = str(masks_dir / "object_a_pt1.npz")
 
     # --- Step 1: Extract first frame ---
     t0 = time.time()
@@ -338,14 +486,6 @@ def main():
         points_b = prev.get("object_b", {}).get("points", [])
     timings["molmopoint"] = time.time() - t0
 
-    # molmopoint is no longer needed after step 2 — shut it down to free
-    # GPU VRAM for TAPIP3D. shutdown_server is a no-op if molmopoint
-    # isn't running (e.g. resume past step 2). sam-audio is assumed to
-    # be kept running externally on :8766 and is NOT managed here.
-    if start <= STEPS.index("molmopoint"):
-        log("shutting down molmopoint to free VRAM")
-        shutdown_server(MOLMOPOINT_SHUTDOWN_URL, "molmopoint", wait_port=8765)
-
     # --- Step 3: Overlay points on first frame ---
     t0 = time.time()
     if start <= STEPS.index("overlay"):
@@ -364,11 +504,11 @@ def main():
         xy_b = [[pt[-2], pt[-1]] for pt in points_b]
 
         log(f"step 4: SAM2 segmentation for object_a='{args.object_a}'")
-        sam2_a = call_sam2(video_path, xy_a, mask_a_path)
+        sam2_a = call_sam2_per_point_union(video_path, xy_a, mask_a_path)
         log(f"  mask_a: {sam2_a['num_frames']} frames, {sam2_a['height']}x{sam2_a['width']}")
 
         log(f"step 4: SAM2 segmentation for object_b='{args.object_b}'")
-        sam2_b = call_sam2(video_path, xy_b, mask_b_path)
+        sam2_b = call_sam2_per_point_union(video_path, xy_b, mask_b_path)
         log(f"  mask_b: {sam2_b['num_frames']} frames, {sam2_b['height']}x{sam2_b['width']}")
     else:
         log("step 4: skipped (sam2)")
@@ -414,11 +554,18 @@ def main():
     t0 = time.time()
     tracking_path = str(tracking_dir / "result.npz")
     if start <= STEPS.index("tapip3d"):
-        # Collect all available mask paths
-        mask_paths_for_tracking = [p for p in [mask_a_path, mask_b_path, mask_gripper_path] if p]
-        log(f"step 6: TAPIP3D tracking ({len(mask_paths_for_tracking)} masks, subsample={args.subsample_factor})")
+        # Seed tracking points only on the gripper mask (frame 0). object_a /
+        # object_b are not tracked here — they're only consumed downstream
+        # via dense depth (calibrate / contact / open_close).
+        if not mask_gripper_path:
+            raise RuntimeError(
+                "TAPIP3D needs the gripper mask but step 5 produced none "
+                "(gripper detection failed). Cannot seed tracking points.")
+        mask_paths_for_tracking = [mask_gripper_path]
+        log(f"step 6: TAPIP3D tracking on gripper mask only "
+            f"(subsample={args.subsample_factor})")
         cmd = [
-            "conda", "run", "--no-capture-output", "-n", "tapip3d",
+            "conda", "run", "--no-capture-output", "-n", "tapip3d_fixed",
             "python", "-u", str(REPO_DIR / "run_tapip3d.py"),
             "--video", video_path,
             "--mask-paths", *mask_paths_for_tracking,
@@ -438,17 +585,26 @@ def main():
     t0 = time.time()
     calibrated_path = str(tracking_dir / "calibrated_result.npz")
     depth_cal_vis = str(overlays_dir / "depth_calibration.png")
+    depth_cal_diff_vis = str(overlays_dir / "depth_calibration_difference.png")
     if start <= STEPS.index("calibrate"):
-        log("step 7: depth calibration")
+        log(f"step 7: depth calibration ({args.calibration_mode})")
         cmd = [
             "python", str(REPO_DIR / "calibrate_depth.py"),
             "--result", tracking_path,
             "--depth-gt", depth_path,
             "--output", calibrated_path,
             "--vis-output", depth_cal_vis,
+            "--diff-output", depth_cal_diff_vis,
             "--max-depth", "1.0",
         ]
-        if args.vertical_tilt:
+        if args.calibration_mode == "gripper_mask_scale_offset":
+            if not mask_gripper_path:
+                raise RuntimeError(
+                    "gripper_mask_scale_offset calibration needs a gripper mask, "
+                    "but none is available"
+                )
+            cmd += ["--calibration-mask", mask_gripper_path]
+        elif args.vertical_tilt:
             cmd.append("--vertical-tilt")
         result_proc = subprocess.run(cmd, text=True)
         if result_proc.returncode != 0:
@@ -508,17 +664,43 @@ def main():
     t0 = time.time()
     contact_path = str(tracking_dir / "contact.npz")
     contact_overlay = str(overlays_dir / "contact.mp4")
+    contact_plot = str(overlays_dir / "contact_pairs.png")
+    contact_mask_a_path = mask_a_path
+
+    # When object_a is described as "gripper", union object_a's SAM2 mask
+    # with the gripper-detector mask so the contact / force-vector
+    # computation sees the full gripper. Skip when the gripper mask is
+    # missing (no detection) or when object_a is something else (e.g.
+    # "carrot"), in which case the masks describe different things.
+    if (mask_gripper_path and "gripper" in args.object_a.lower()
+            and start <= STEPS.index("contact")
+            and Path(mask_a_path).exists()
+            and Path(mask_gripper_path).exists()):
+        contact_mask_a_path = str(masks_dir / "object_a_union_gripper.npz")
+        m_a = np.load(mask_a_path)["mask"]
+        m_g = np.load(mask_gripper_path)["mask"]
+        union = np.logical_or(m_a, m_g)
+        np.savez(contact_mask_a_path, mask=union)
+        log(f"step 9 prep: object_a ∪ gripper -> {contact_mask_a_path} "
+            f"(a={int(m_a.sum())} g={int(m_g.sum())} u={int(union.sum())} px)")
+
     if start <= STEPS.index("contact"):
-        log("step 9: contact detection (A <-> B)")
+        log("step 9: contact detection (A <-> B) "
+            f"contact_dist_m={contact_cfg['contact_dist_m']} "
+            f"min_pairs={contact_cfg['min_pairs']} "
+            f"config={args.contact_config}")
         cmd = [
             "python", str(REPO_DIR / "detect_contact.py"),
             "--calibrated", calibrated_path,
-            "--mask-a", mask_a_path,
+            "--mask-a", contact_mask_a_path,
             "--mask-b", mask_b_path,
             "--video", video_path,
             "--output", contact_path,
             "--overlay-output", contact_overlay,
+            "--plot-output", contact_plot,
             "--subsample-factor", str(args.subsample_factor),
+            "--contact-dist", str(contact_cfg["contact_dist_m"]),
+            "--min-pairs", str(contact_cfg["min_pairs"]),
         ]
         result_proc = subprocess.run(cmd, text=True)
         if result_proc.returncode != 0:
@@ -548,25 +730,84 @@ def main():
         log("step 10: skipped (base_transform)")
     timings["base_transform"] = time.time() - t0
 
-    # --- Step 11: SAM-Audio separation ---
+    # --- Step 11: Gripper open/close detection ---
+    # Computes per-frame min 3D distance between the two SAM2 per-point
+    # masks of object_a (typical gripper case: MolmoPoint returns one point
+    # per finger -> two masks). Hysteresis: close<5cm, open>5.9cm.
+    # Skipped cleanly when only a single point came back (no per-point masks).
+    t0 = time.time()
+    open_close_path = str(tracking_dir / "open_close.npz")
+    open_close_plot = str(overlays_dir / "open_close.png")
+    open_close_overlay = str(overlays_dir / "contact_open_close.mp4")
+    open_close_available = (Path(mask_a_pt0_path).exists()
+                            and Path(mask_a_pt1_path).exists())
+    if start <= STEPS.index("open_close"):
+        if open_close_available:
+            log("step 11: gripper open/close detection (hysteresis 5cm/5.9cm)")
+            cmd = [
+                "python", str(REPO_DIR / "detect_open_close.py"),
+                "--calibrated", calibrated_path,
+                "--mask-pt0", mask_a_pt0_path,
+                "--mask-pt1", mask_a_pt1_path,
+                "--output", open_close_path,
+                "--plot-output", open_close_plot,
+                "--overlay-input", contact_overlay,
+                "--overlay-output", open_close_overlay,
+                "--threshold-m", "0.05",
+                "--open-threshold-m", "0.059",
+            ]
+            result_proc = subprocess.run(cmd, text=True)
+            if result_proc.returncode != 0:
+                raise RuntimeError(
+                    f"detect_open_close failed (exit {result_proc.returncode})")
+        else:
+            log("step 11: skipped (no per-point masks for object_a "
+                "- MolmoPoint returned <=1 point)")
+    else:
+        log("step 11: skipped (open_close)")
+    timings["open_close"] = time.time() - t0
+
+    # --- Step 12: SAM-Audio separation ---
     t0 = time.time()
     audio_dir = capture_dir / "audio"
-    sam_audio_target = str(audio_dir / "video_target.wav")
-    sam_audio_residual = str(audio_dir / "video_residual.wav")
+    # Cache key derived from the trimmed-video stem so this matches what
+    # sam_audio_server.py actually writes (`{stem}_target.wav` / `_residual.wav`).
+    _sa_stem = Path(video_path).stem
+    sam_audio_target = str(audio_dir / f"{_sa_stem}_target.wav")
+    sam_audio_residual = str(audio_dir / f"{_sa_stem}_residual.wav")
+    sam_audio_meta_path = audio_dir / f"{_sa_stem}_sam_audio_request.json"
+    explicit_sam_audio_description = args.sam_audio_description is not None
     sam_audio_description = args.sam_audio_description or \
         f"the sound of {args.object_a} and {args.object_b}"
     union_mask_path = str(masks_dir / "sam_audio_union.npz")
-    if start <= STEPS.index("sam_audio"):
+    if not sam_audio_enabled:
+        log("step 12: skipped (SAM-Audio disabled; loudness will use full video audio)")
+        sam_audio_target = None
+        sam_audio_residual = None
+    elif (Path(sam_audio_target).exists() and Path(sam_audio_residual).exists()
+          and start < STEPS.index("sam_audio")
+          and (
+              not explicit_sam_audio_description
+              or sam_audio_cache_matches(
+                  sam_audio_meta_path,
+                  sam_audio_description,
+                  args.sam_audio_mask,
+              )
+          )):
+        # Resuming from an earlier step (e.g. --start-from contact) and the
+        # audio outputs are already on disk from a prior run. Skip re-running
+        # SAM-Audio (which is the slowest GPU step) and reuse the cache.
+        log(f"step 12: skipped (cached: {sam_audio_target} exists)")
+    elif start <= STEPS.index("sam_audio"):
         audio_dir.mkdir(exist_ok=True)
 
-        # sam-audio is assumed to be kept running externally on :8766.
-        # Check it's reachable so we fail loud if it isn't.
+        # sam-audio server is started by start_servers.sh and kept running.
+        # Fail loud if the port isn't open.
         if not _port_open("127.0.0.1", 8766):
             raise RuntimeError(
                 "sam-audio server not reachable on 127.0.0.1:8766. "
-                "Start it manually: /home/envs/sam-audio/bin/python "
-                "/home/force-aware-video-generation/sam_audio_server.py")
-        log("step 11: sam-audio server reachable on :8766")
+                "Start it via: bash start_servers.sh")
+        log("step 12: sam-audio server reachable on :8766")
 
         # Resolve which mask to send to SAM-Audio.
         if args.sam_audio_mask == "none":
@@ -593,7 +834,7 @@ def main():
         else:
             raise ValueError(f"unknown sam-audio-mask choice: {args.sam_audio_mask}")
 
-        log(f"step 11: SAM-Audio separation (desc='{sam_audio_description}', "
+        log(f"step 12: SAM-Audio separation (desc='{sam_audio_description}', "
             f"mask={args.sam_audio_mask})")
         sa_result = call_sam_audio(
             video_path=video_path,
@@ -603,39 +844,65 @@ def main():
         )
         sam_audio_target = sa_result["target_path"]
         sam_audio_residual = sa_result["residual_path"]
+        sam_audio_meta_path.write_text(json.dumps({
+            "description": sam_audio_description,
+            "mask_choice": args.sam_audio_mask,
+            "video_path": video_path,
+            "target_path": sam_audio_target,
+            "residual_path": sam_audio_residual,
+        }, indent=2, sort_keys=True))
         log(f"  target   -> {sam_audio_target}")
         log(f"  residual -> {sam_audio_residual}")
         # Leaves sam-audio running; it is managed externally.
     else:
-        log("step 11: skipped (sam_audio)")
+        log("step 12: skipped (sam_audio)")
     timings["sam_audio"] = time.time() - t0
 
-    # --- Step 12: Loudness analysis on SAM-Audio target ---
+    # --- Step 13: Loudness analysis ---
+    # When enabled, analyze the separated target wav.
+    # When disabled, analyze the original video's full audio track.
     t0 = time.time()
     loudness_path = str(audio_dir / "loudness.npz")
     loudness_plot = str(overlays_dir / "loudness.png")
-    if start <= STEPS.index("loudness"):
+    loudness_meta_path = audio_dir / "loudness_request.json"
+    loudness_source = sam_audio_target if sam_audio_enabled else video_path
+    if (Path(loudness_path).exists()
+            and start < STEPS.index("loudness")
+            and loudness_cache_matches(
+                loudness_meta_path,
+                loudness_source,
+                sam_audio_enabled,
+            )):
+        # Resuming from before loudness; reuse cached output only when it was
+        # computed from the same audio source.
+        log(f"step 13: skipped (cached: {loudness_path} exists)")
+    elif start <= STEPS.index("loudness"):
         audio_dir.mkdir(exist_ok=True)
-        log("step 12: loudness analysis on SAM-Audio target")
+        log(f"step 13: loudness analysis on "
+            f"{'SAM-Audio target' if sam_audio_enabled else 'original video audio'}")
         # analyze_loudness.py takes --video but PyAV accepts .wav via the same path.
         cmd = [
             "python", str(REPO_DIR / "analyze_loudness.py"),
-            "--video", sam_audio_target,
+            "--video", loudness_source,
             "--output", loudness_path,
             "--plot", loudness_plot,
         ]
         result_proc = subprocess.run(cmd, text=True)
         if result_proc.returncode != 0:
             raise RuntimeError(f"analyze_loudness failed (exit {result_proc.returncode})")
+        loudness_meta_path.write_text(json.dumps({
+            "audio_source": loudness_source,
+            "sam_audio_enabled": sam_audio_enabled,
+        }, indent=2, sort_keys=True))
     else:
-        log("step 12: skipped (loudness)")
+        log("step 13: skipped (loudness)")
     timings["loudness"] = time.time() - t0
 
-    # --- Step 13: Assemble final PKL ---
+    # --- Step 14: Assemble final PKL ---
     t0 = time.time()
     pkl_path = str(capture_dir / "pipeline_outputs.pkl")
     if start <= STEPS.index("assemble_pkl"):
-        log("step 13: assembling final PKL")
+        log("step 14: assembling final PKL")
 
         # Load gripper trajectory (base frame)
         traj_base = np.load(gripper_base_path)
@@ -687,6 +954,20 @@ def main():
                 lufs_aligned[t] = lufs_all[audio_idx]
                 linear_aligned[t] = linear_all[audio_idx]
 
+        # Optional gripper open/close (from step 11). Missing when MolmoPoint
+        # returned only one point for object_a — leave fields out in that case.
+        gripper_is_open = None
+        gripper_min_dist = None
+        gripper_threshold_m = None
+        gripper_open_threshold_m = None
+        if Path(open_close_path).exists():
+            oc = np.load(open_close_path)
+            gripper_is_open = oc["is_open"].astype(bool)
+            gripper_min_dist = oc["min_dist"].astype(np.float32)
+            gripper_threshold_m = float(oc["threshold_m"])
+            if "open_threshold_m" in oc.files:
+                gripper_open_threshold_m = float(oc["open_threshold_m"])
+
         # Build per-frame dicts
         frames_list = []
         for t in range(T_track):
@@ -698,6 +979,12 @@ def main():
                 "original_audio_lufs": float(lufs_aligned[t]),
                 "original_audio_linear_loudness": float(linear_aligned[t]),
             }
+            if gripper_is_open is not None and t < len(gripper_is_open):
+                frame_dict["gripper_is_open"] = bool(gripper_is_open[t])
+                frame_dict["gripper_min_dist_m"] = (
+                    float(gripper_min_dist[t])
+                    if not np.isnan(gripper_min_dist[t]) else None
+                )
             if c_flags[t]:
                 n_pairs = int(contact_pair_counts[t])
                 mean_dist = float(contact_mean_dists[t]) if contact_mean_dists is not None else 0.0
@@ -716,9 +1003,8 @@ def main():
             "force_base_source": str(capture_dir / "tracking" / "contact.npz"),
             "original_audio_loudness_source": loudness_path,
             "audio_source_video": video_path,
-            "sam_audio_target_wav": sam_audio_target,
-            "sam_audio_description": sam_audio_description,
-            "sam_audio_mask_choice": args.sam_audio_mask,
+            "loudness_audio_source": loudness_source,
+            "sam_audio_enabled": sam_audio_enabled,
             "frame_step": subsample,
             "fps": video_fps,
             "audio_source_duration_sec": video_duration,
@@ -728,12 +1014,23 @@ def main():
             "linear_min_lufs": -70.0,
             "frames": frames_list,
         }
+        if sam_audio_enabled:
+            pkl_data["sam_audio_target_wav"] = sam_audio_target
+            pkl_data["sam_audio_description"] = sam_audio_description
+            pkl_data["sam_audio_mask_choice"] = args.sam_audio_mask
+        if gripper_is_open is not None:
+            pkl_data["gripper_open_close_source"] = open_close_path
+            # threshold_m is the OPEN -> CLOSE threshold; open_threshold_m
+            # is the CLOSE -> OPEN threshold (hysteresis upper edge).
+            pkl_data["gripper_open_close_threshold_m"] = gripper_threshold_m
+            if gripper_open_threshold_m is not None:
+                pkl_data["gripper_open_close_open_threshold_m"] = gripper_open_threshold_m
 
         with open(pkl_path, "wb") as f:
             pickle.dump(pkl_data, f)
         log(f"  PKL saved -> {pkl_path}")
     else:
-        log("step 13: skipped (assemble_pkl)")
+        log("step 14: skipped (assemble_pkl)")
     timings["assemble_pkl"] = time.time() - t0
 
     # --- Timing summary ---
@@ -758,13 +1055,18 @@ def main():
         "gripper_trajectory": {"camera_frame": gripper_traj_path, "base_frame": gripper_base_path},
         "T_robot_camera": t_robot_camera_json,
         "contact": {"path": contact_path},
-        "sam_audio": {"target": sam_audio_target, "residual": sam_audio_residual,
-                      "description": sam_audio_description, "mask_choice": args.sam_audio_mask},
-        "loudness": {"path": loudness_path, "plot": loudness_plot, "source": sam_audio_target},
+        "loudness": {"path": loudness_path, "plot": loudness_plot, "source": loudness_source},
         "pipeline_pkl": pkl_path,
         "timings": {k: round(v, 1) for k, v in timings.items()},
         "total_time": round(total, 1),
     }
+    if sam_audio_enabled:
+        result["sam_audio"] = {
+            "target": sam_audio_target,
+            "residual": sam_audio_residual,
+            "description": sam_audio_description,
+            "mask_choice": args.sam_audio_mask,
+        }
     Path(result_path).write_text(json.dumps(result, indent=2))
     log(f"result saved to {result_path}")
     print(json.dumps(result, indent=2))
@@ -834,4 +1136,38 @@ Example — rerun from calibration with vertical-tilt correction:
         --object-a "yellow peeler" \
         --object-b "carrot" \
         --vertical-tilt --start-from "contact"
+
+
+                python /home/guanhuaji/force-aware-video-generation/pipeline.py \
+        /home/guanhuaji/force-aware-video-generation/capture_20260423_191310 \
+        --object-a "gripper" \
+        --object-b "table" \
+        --vertical-tilt --start-from "contact"
+
+
+        python /home/guanhuaji/force-aware-video-generation/pipeline.py \
+        /home/guanhuaji/force-aware-video-generation/book \
+        --object-a "gripper" \
+        --object-b "table" \
+        --vertical-tilt
+
+
+        python /home/guanhuaji/force-aware-video-generation/pipeline.py \
+        /home/guanhuaji/force-aware-video-generation/magazine \
+        --object-a "gripper" \
+        --object-b "table" \
+        --vertical-tilt
+
+
+                python /home/guanhuaji/force-aware-video-generation/pipeline.py \
+        /home/guanhuaji/see/1 \
+        --object-a "gripper" \
+        --object-b "table" \
+        --start-from calibrate
+        --vertical-tilt \
+
+
+
+python sam_audio_client.py   /home/guanhuaji/video-generation/force_awared_results/peeling2/step1_inputs/video.mp4   \
+    --description "peeling cucumber"   --output-dir /home/guanhuaji/video-generation/force_awared_results/peeling2
 """

@@ -110,6 +110,17 @@ def main():
     gripper_coords = coords[:, in_gripper, :]  # (T, n_gripper, 3)
     gripper_visibs = visibs[:, in_gripper]  # (T, n_gripper)
 
+    # TAPIP3D marks a point "visible" only when its confidence sigmoid
+    # crosses vis_threshold=0.9. On very short clips (~7 frames) the model
+    # never reaches that threshold and returns visibs=all-False, which would
+    # make the per-frame rigid fit degenerate to identity. Detect that case
+    # and fall back to treating every gripper point as always visible.
+    if not gripper_visibs.any():
+        print("WARNING: visibs is all-False (likely short-clip threshold "
+              "artifact from TAPIP3D). Falling back to treating every "
+              "gripper point as visible.")
+        gripper_visibs = np.ones_like(gripper_visibs, dtype=bool)
+
     # --- Compute rigid-body transform for each frame relative to frame 0 ---
     P0 = gripper_coords[0]  # (n_gripper, 3) reference
     rotations = np.zeros((T, 3, 3))
