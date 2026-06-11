@@ -31,6 +31,12 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 
+def sampled_mask_index(mask_num_frames, depth_num_frames, frame_idx, subsample_factor):
+    if mask_num_frames == depth_num_frames:
+        return frame_idx
+    return min(frame_idx * subsample_factor, mask_num_frames - 1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--calibrated", required=True,
@@ -86,7 +92,7 @@ def main():
     ptsB = np.zeros(T_sub, dtype=int)
 
     for t in range(T_sub):
-        t_orig = min(t * sub, T_full - 1)
+        t_orig = sampled_mask_index(T_full, T_sub, t, sub)
         K = intr[t]
         fx, fy = float(K[0, 0]), float(K[1, 1])
         cx, cy = float(K[0, 2]), float(K[1, 2])

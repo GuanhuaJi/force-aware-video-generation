@@ -308,6 +308,18 @@ def detect_gripper(image_path):
     return data["boxes"], data["scores"]
 
 
+def select_leftmost_gripper_box(boxes, scores):
+    """Pick the leftmost detected gripper box and its corresponding score."""
+    if not boxes:
+        return None, None
+    leftmost_idx = min(
+        range(len(boxes)),
+        key=lambda i: ((boxes[i][0] + boxes[i][2]) * 0.5, boxes[i][0]),
+    )
+    score = scores[leftmost_idx] if scores and leftmost_idx < len(scores) else None
+    return boxes[leftmost_idx], score
+
+
 def call_sam_audio(video_path, description, mask_path="", output_dir=""):
     """Call SAM-Audio server to separate audio. Returns result dict."""
     payload = json.dumps({
@@ -413,6 +425,20 @@ def main():
                     help="pass --vertical-tilt to calibrate_depth (fits a "
                          "v-linear offset so top-biased-far / bottom-biased-near "
                          "tilt in monocular depth is removed).")
+    ap.add_argument(
+        "--rotate-base-trajectory-x-camera-z-angle",
+        action="store_true",
+        help="deprecated alias for --rotate-base-trajectory-y-camera-z-angle",
+    )
+    ap.add_argument(
+        "--rotate-base-trajectory-y-camera-z-angle",
+        action="store_true",
+        help=(
+            "after base-frame transform, rotate final trajectory positions "
+            "counterclockwise around +base Y by the acute angle between "
+            "camera +Z and base X"
+        ),
+    )
     args = ap.parse_args()
     sam_audio_enabled = USE_SAM_AUDIO and not args.no_sam_audio
     contact_cfg = load_contact_config(args.contact_config)
@@ -520,8 +546,18 @@ def main():
         log("step 5: detecting gripper")
         gripper_boxes, gripper_scores = detect_gripper(first_frame)
         if gripper_boxes:
-            gripper_box = gripper_boxes[0]
-            log(f"  gripper box: {gripper_box} (score={gripper_scores[0]:.3f})")
+            gripper_box, gripper_score = select_leftmost_gripper_box(
+                gripper_boxes, gripper_scores
+            )
+            if len(gripper_boxes) > 1:
+                log(
+                    f"  detected {len(gripper_boxes)} grippers; "
+                    "using leftmost detection"
+                )
+            score_text = (
+                f"{gripper_score:.3f}" if gripper_score is not None else "unknown"
+            )
+            log(f"  gripper box: {gripper_box} (score={score_text})")
 
             # Draw gripper bounding box overlay
             gripper_overlay_path = str(overlays_dir / "gripper.png")
@@ -723,6 +759,9 @@ def main():
             "--output", gripper_base_path,
             "--vis-output", gripper_base_vis + ".png",
         ]
+        if (args.rotate_base_trajectory_y_camera_z_angle
+                or args.rotate_base_trajectory_x_camera_z_angle):
+            cmd += ["--rotate-base-trajectory-y-camera-z-angle"]
         result_proc = subprocess.run(cmd, text=True)
         if result_proc.returncode != 0:
             raise RuntimeError(f"transform_to_base failed (exit {result_proc.returncode})")

@@ -1,4 +1,5 @@
 {
   "contact_dist_m": 0.005,
-  "min_pairs": 300
+  "min_pairs_blackboard": 400,
+  "min_pairs": 100
 }

@@ -17,9 +17,9 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-USE_SAM_AUDIO="${USE_SAM_AUDIO:-1}"
-GPU="${GPU:-0}"
-SAM_AUDIO_GPU="${SAM_AUDIO_GPU:-1}"
+USE_SAM_AUDIO="${USE_SAM_AUDIO:-0}"
+GPU="${GPU:-1}"
+SAM_AUDIO_GPU="${SAM_AUDIO_GPU:-2}"
 SAM2_MAX_CONCURRENT_REQUESTS="${SAM2_MAX_CONCURRENT_REQUESTS:-5}"
 
 # Resolve env python binaries directly. Using `conda run` creates an extra

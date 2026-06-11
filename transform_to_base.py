@@ -20,6 +20,25 @@ from mpl_toolkits.mplot3d import Axes3D
 import numpy as np
 
 
+def rotation_y(angle_rad):
+    """Right-handed rotation matrix around base-frame +Y."""
+    c = np.cos(angle_rad)
+    s = np.sin(angle_rad)
+    return np.array([
+        [c, 0.0, s],
+        [0.0, 1.0, 0.0],
+        [-s, 0.0, c],
+    ])
+
+
+def camera_z_base_x_axis_angle(R_robot_camera):
+    """Smallest angle between camera +Z and base +/-X, in radians."""
+    camera_z_in_base = R_robot_camera[:, 2]
+    camera_z_in_base = camera_z_in_base / np.linalg.norm(camera_z_in_base)
+    cos_directed = float(np.clip(camera_z_in_base[0], -1.0, 1.0))
+    return float(np.arccos(abs(cos_directed))), cos_directed, camera_z_in_base
+
+
 def draw_trajectory(ax, centroids, rotations, keyframes, title, axis_len=0.03):
     """Draw trajectory with orientation axes at keyframes."""
     T = len(centroids)
@@ -85,6 +104,22 @@ def main():
     ap.add_argument("--t-robot-camera", required=True, help="T_robot_camera JSON from apriltag")
     ap.add_argument("--output", required=True, help="output base-frame trajectory .npz")
     ap.add_argument("--vis-output", required=True, help="output visualization .png (base name, will create 4 files)")
+    ap.add_argument(
+        "--rotate-base-trajectory-x-camera-z-angle",
+        action="store_true",
+        help=(
+            "deprecated alias for --rotate-base-trajectory-y-camera-z-angle"
+        ),
+    )
+    ap.add_argument(
+        "--rotate-base-trajectory-y-camera-z-angle",
+        action="store_true",
+        help=(
+            "after transforming to base frame, rotate base-frame trajectory "
+            "counterclockwise around +base Y by the acute angle between "
+            "camera +Z and base X."
+        ),
+    )
     args = ap.parse_args()
 
     # --- Load data ---
@@ -150,6 +185,36 @@ def main():
         n_contact = contact_flags.sum()
         print(f"Contact normals transformed: {n_contact} contact frames")
 
+    rotate_base_trajectory_y = (
+        args.rotate_base_trajectory_y_camera_z_angle
+        or args.rotate_base_trajectory_x_camera_z_angle
+    )
+    trajectory_y_rotation_deg = 0.0
+    trajectory_y_rotation_angle_deg = 0.0
+    trajectory_y_rotation_matrix = np.eye(3)
+    if rotate_base_trajectory_y:
+        axis_angle_rad, cos_directed, camera_z_in_base = camera_z_base_x_axis_angle(R_rc)
+        rotate_rad = axis_angle_rad
+        trajectory_y_rotation_matrix = rotation_y(rotate_rad)
+        trajectory_y_rotation_deg = float(np.rad2deg(rotate_rad))
+        trajectory_y_rotation_angle_deg = float(np.rad2deg(axis_angle_rad))
+
+        t_base = (trajectory_y_rotation_matrix @ t_base.T).T
+        gripper_coords_base = np.einsum(
+            "ij,tnj->tni", trajectory_y_rotation_matrix, gripper_coords_base
+        )
+        if contact_normals_base is not None:
+            contact_centers_base = (trajectory_y_rotation_matrix @ contact_centers_base.T).T
+        centroids_base = gripper_coords_base.mean(axis=1)
+        centroids_rel = centroids_base - centroids_base[0:1]
+
+        print(
+            "Applied base-frame trajectory Y rotation: "
+            f"{trajectory_y_rotation_deg:.6f} deg counterclockwise "
+            f"(acute camera +Z vs base X angle {trajectory_y_rotation_angle_deg:.6f} deg, "
+            f"directed cos={cos_directed:.6f}, camera_z_base={camera_z_in_base})"
+        )
+
     # --- Keyframes ---
     if T_frames >= 5:
         keyframes = [0, T_frames // 4, T_frames // 2, 3 * T_frames // 4, T_frames - 1]
@@ -166,6 +231,10 @@ def main():
         gripper_coords=gripper_coords_base,
         residuals=residuals,
         T_robot_camera=T_robot_camera,
+        trajectory_y_rotation_enabled=rotate_base_trajectory_y,
+        trajectory_y_rotation_deg=trajectory_y_rotation_deg,
+        trajectory_y_rotation_angle_deg=trajectory_y_rotation_angle_deg,
+        trajectory_y_rotation_matrix=trajectory_y_rotation_matrix,
     )
     if contact_normals_base is not None:
         save_dict["contact_flags"] = contact_flags

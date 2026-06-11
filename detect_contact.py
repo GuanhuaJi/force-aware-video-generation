@@ -39,6 +39,12 @@ def back_project(mask, depth, K):
     return points, pixels
 
 
+def sampled_mask_index(mask_num_frames, depth_num_frames, frame_idx, subsample_factor):
+    if mask_num_frames == depth_num_frames:
+        return frame_idx
+    return min(frame_idx * subsample_factor, mask_num_frames - 1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--calibrated", required=True, help="calibrated_result.npz")
@@ -88,14 +94,13 @@ def main():
     contact_centers_2d = np.zeros((T, 2), dtype=int)  # in video resolution
 
     for t in range(T):
-        t_vid = t * args.subsample_factor
-        if t_vid >= mask_a_full.shape[0]:
-            t_vid = mask_a_full.shape[0] - 1
+        t_vid_a = sampled_mask_index(mask_a_full.shape[0], T, t, args.subsample_factor)
+        t_vid_b = sampled_mask_index(mask_b_full.shape[0], T, t, args.subsample_factor)
 
         # Resize masks to inference resolution
-        ma = cv2.resize(mask_a_full[t_vid, 0].astype(np.uint8),
+        ma = cv2.resize(mask_a_full[t_vid_a, 0].astype(np.uint8),
                         (W_inf, H_inf), interpolation=cv2.INTER_NEAREST).astype(bool)
-        mb = cv2.resize(mask_b_full[t_vid, 0].astype(np.uint8),
+        mb = cv2.resize(mask_b_full[t_vid_b, 0].astype(np.uint8),
                         (W_inf, H_inf), interpolation=cv2.INTER_NEAREST).astype(bool)
 
         # Dilate masks

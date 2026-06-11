@@ -80,6 +80,16 @@ def main():
                     choices=["gripper_mask_scale_offset", "global"],
                     help="passed through; default pipeline mode uses gripper mask scale+offset")
     ap.add_argument("--vertical-tilt", action="store_true", help="passed through")
+    ap.add_argument(
+        "--rotate-base-trajectory-x-camera-z-angle",
+        action="store_true",
+        help="deprecated alias for --rotate-base-trajectory-y-camera-z-angle",
+    )
+    ap.add_argument(
+        "--rotate-base-trajectory-y-camera-z-angle",
+        action="store_true",
+        help="passed through; rotate final base-frame trajectory around +base Y",
+    )
 
     args = ap.parse_args()
 
@@ -134,6 +144,9 @@ def main():
             cmd += ["--calibration-mode", args.calibration_mode]
         if args.vertical_tilt:
             cmd += ["--vertical-tilt"]
+        if (args.rotate_base_trajectory_y_camera_z_angle
+                or args.rotate_base_trajectory_x_camera_z_angle):
+            cmd += ["--rotate-base-trajectory-y-camera-z-angle"]
 
         env = os.environ.copy()
         # pipeline.py reads `GPU` and sets CUDA_VISIBLE_DEVICES from it for
@@ -288,13 +301,88 @@ python /home/guanhuaji/force-aware-video-generation/batch_pipeline.py \
     --object-a "black plastic foam" \
     --object-b "whiteboard" \
     --no-sam-audio \
-    --start-from contact
+    --start-from calibrate
+    --vertical-tilt \
 
 
         python /home/guanhuaji/force-aware-video-generation/batch_pipeline.py \
-    --folders /home/guanhuaji/see/1 \
+    --folders /home/guanhuaji/capture_20260506_190228 \
     --gpus 3 \
     --object-a "black plastic foam" \
     --object-b "whiteboard" \
+    --no-sam-audio \
+    --start-from contact
+
+
+            python /home/guanhuaji/force-aware-video-generation/batch_pipeline.py \
+    --folders /home/guanhuaji/ss/7 \
+    /home/guanhuaji/ss/8 \
+    /home/guanhuaji/ss/9 \
+    --gpus 3 4 5\
+    --object-a "blackboard eraser between gripper" \
+    --object-b "whiteboard" \
     --no-sam-audio
+
+
+                python /home/guanhuaji/force-aware-video-generation/batch_pipeline.py \
+    --folders /home/guanhuaji/ss/2 \
+    /home/guanhuaji/ss/3 \
+    /home/guanhuaji/ss/4 \
+    /home/guanhuaji/ss/5 \
+    /home/guanhuaji/ss/6 \
+    --gpus 3 4 5 6 7\
+    --object-a "blackboard eraser between gripper" \
+    --object-b "whiteboard" \
+    --no-sam-audio \
+    --start-from calibrate \
+    --calibration-mode global \
+    --vertical-tilt
+
+
+                    python /home/guanhuaji/force-aware-video-generation/batch_pipeline.py \
+    --folders /home/guanhuaji/ss/7 \
+    /home/guanhuaji/ss/8 \
+    /home/guanhuaji/ss/9 \
+    --gpus 3 4 5\
+    --object-a "blackboard eraser between gripper" \
+    --object-b "whiteboard" \
+    --no-sam-audio \
+    --start-from calibrate \
+    --calibration-mode global \
+    --vertical-tilt \
+    --rotate-base-trajectory-x-camera-z-angle
+
+
+    python /home/guanhuaji/force-aware-video-generation/batch_pipeline.py \
+    --folders /home/guanhuaji/ss/12 \
+    --gpus 3 \
+    --object-a "blackboard eraser between gripper" \
+    --object-b "whiteboard" \
+    --no-sam-audio \
+    --calibration-mode global \
+    --vertical-tilt \
+    --rotate-base-trajectory-x-camera-z-angle
+
+
+    python /home/guanhuaji/force-aware-video-generation/batch_pipeline.py \
+    --folders /home/guanhuaji/capture_20260512_p16_notag \
+    --gpus 3 \
+    --object-a "yellow peeler" \
+    --object-b "carrot" \
+    --no-sam-audio \
+    --calibration-mode global \
+    --vertical-tilt
+
+
+    python /home/guanhuaji/force-aware-video-generation/batch_pipeline.py \
+    --folders /home/guanhuaji/capture_20260512_p8_notag \
+        /home/guanhuaji/capture_20260512_p16_notag \
+    --gpus 3 5 \
+    --object-a "yellow peeler" \
+    --object-b "carrot" \
+    --no-sam-audio \
+    --calibration-mode global \
+    --vertical-tilt \
+    --rotate-base-trajectory-y-camera-z-angle \
+    --start-from contact
 '''
