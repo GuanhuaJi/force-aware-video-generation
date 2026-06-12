@@ -43,18 +43,30 @@ The following conda environments are required:
 | `gripper_det` | detect_gripper.py |
 | `tapip3d` | run_tapip3d.py |
 
-### Third-party dependencies
+### Model and external repo installs
 
-External repos are symlinked under `third_party/`:
+This repository does not vendor external model repositories. Install the model
+packages/checkpoints in their own conda environments, then point the pipeline at
+the local installs with environment variables when needed.
 
-```
-third_party/
-  gripper_detector/ -> /workspace/Gripper_detector
-  sam2/             -> /workspace/sam2
-  tapip3d/          -> /workspace/TAPIP3D
-```
+| Component | Expected install |
+|-----------|------------------|
+| MolmoPoint | Install in the `molmopoint` conda environment. `molmopoint_server.py` loads `allenai/MolmoPoint-8B` by default, or `MOLMOPOINT_MODEL` if set. |
+| SAM2 | Install the SAM2 repo/package in the `sam2` conda environment and download the SAM2 checkpoint. Set `SAM2_CHECKPOINT` if the checkpoint is not at `$SAM2_DIR/checkpoints/sam2_hiera_large.pt`. |
+| SAM-Audio | Install in the `sam-audio` conda environment. `sam_audio_server.py` loads `facebook/sam-audio-large` by default, or `SAM_AUDIO_MODEL` if set. |
+| TAPIP3D | Install the TAPIP3D repo in the `tapip3d` conda environment and download its checkpoint. Set `TAPIP3D_DIR` if it is not at `/workspace/TAPIP3D`. |
+| Gripper Detector | Clone/install [`Dantong88/Gripper_detector`](https://github.com/Dantong88/Gripper_detector) in the `gripper_det` conda environment. Set `GRIPPER_DETECTOR_DIR` if it is not at `/workspace/Gripper_detector`. |
 
-MolmoPoint and SAM-Audio are pip-installed in their respective conda environments.
+Useful path variables:
+
+| Variable | Used by | Default |
+|----------|---------|---------|
+| `SAM2_DIR` | SAM2 checkpoint lookup | installed `sam2` package parent |
+| `SAM2_CONFIG_DIR` | SAM2 Hydra config lookup | installed `sam2/configs` package directory |
+| `SAM2_CHECKPOINT` | SAM2 model weights | `$SAM2_DIR/checkpoints/sam2_hiera_large.pt` |
+| `TAPIP3D_DIR` | TAPIP3D source repo and checkpoint lookup | `/workspace/TAPIP3D` |
+| `MEGASAM_INFERENCE` | MegaSAM inference script used by TAPIP3D depth estimation | TAPIP3D's default MegaSAM inference script location |
+| `GRIPPER_DETECTOR_DIR` | Gripper detector config and checkpoint lookup | `/workspace/Gripper_detector` |
 
 ## Usage
 
@@ -208,5 +220,4 @@ force-aware-video-generation/
   transform_to_base.py     # Camera-to-base frame transform
   analyze_loudness.py      # Audio loudness analysis
   visualize_pointcloud.py  # Point-cloud visualization helper
-  third_party/             # Symlinks to external repos
 ```

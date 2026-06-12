@@ -11,8 +11,13 @@ import sys
 import os
 from pathlib import Path
 
-REPO_DIR = Path(__file__).resolve().parent
-TAPIP3D_DIR = REPO_DIR / "third_party" / "tapip3d"
+TAPIP3D_DIR = Path(os.environ.get("TAPIP3D_DIR", "/workspace/TAPIP3D")).expanduser()
+MEGASAM_INFERENCE = Path(
+    os.environ.get(
+        "MEGASAM_INFERENCE",
+        str(TAPIP3D_DIR / "third_party" / "megasam" / "inference.py"),
+    )
+).expanduser()
 sys.path.insert(0, str(TAPIP3D_DIR))
 
 import numpy as np
@@ -27,6 +32,10 @@ import cv2
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def default_tapip3d_checkpoint():
+    return str(TAPIP3D_DIR / "checkpoints" / "tapip3d_final.pth")
 
 
 def get_mask_queries(mask, depths, intrinsics, extrinsics, grid_spacing=8):
@@ -98,7 +107,7 @@ def main():
     ap.add_argument("--fy", type=float, default=898.3770141601562)
     ap.add_argument("--cx", type=float, default=656.6795654296875)
     ap.add_argument("--cy", type=float, default=374.52691650390625)
-    ap.add_argument("--checkpoint", default=str(TAPIP3D_DIR / "checkpoints" / "tapip3d_final.pth"))
+    ap.add_argument("--checkpoint", default=default_tapip3d_checkpoint())
     ap.add_argument("--resolution-factor", type=int, default=2)
     ap.add_argument("--num-iters", type=int, default=6)
     ap.add_argument("--support-grid-size", type=int, default=16)
@@ -158,7 +167,7 @@ def main():
     # --- Depth estimation with MegaSAM ---
     logger.info(f"running depth estimation ({args.depth_model}) ...")
     megasam = MegaSAMAnnotator(
-        script_path=TAPIP3D_DIR / "third_party" / "megasam" / "inference.py",
+        script_path=MEGASAM_INFERENCE,
         depth_model=args.depth_model,
         resolution=inference_res[0] * inference_res[1],
     )

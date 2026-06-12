@@ -36,16 +36,17 @@ import torch
 
 from hydra.core.global_hydra import GlobalHydra
 from hydra import initialize_config_dir
+import sam2 as sam2_pkg
 from sam2.build_sam import build_sam2_video_predictor
 
-REPO_DIR = Path(__file__).resolve().parent
-SAM2_DIR = REPO_DIR / "third_party" / "sam2"
+SAM2_PACKAGE_DIR = Path(sam2_pkg.__file__).resolve().parent
+SAM2_DIR = Path(os.environ.get("SAM2_DIR", SAM2_PACKAGE_DIR.parent)).expanduser()
 
 CHECKPOINT = os.environ.get(
     "SAM2_CHECKPOINT", str(SAM2_DIR / "checkpoints" / "sam2_hiera_large.pt")
 )
 MODEL_CFG = os.environ.get("SAM2_MODEL_CFG", "sam2/sam2_hiera_l.yaml")
-SAM2_CONFIG_DIR = str(SAM2_DIR / "sam2" / "configs")
+SAM2_CONFIG_DIR = os.environ.get("SAM2_CONFIG_DIR", str(SAM2_PACKAGE_DIR / "configs"))
 HOST = "127.0.0.1"
 PORT = 8767
 

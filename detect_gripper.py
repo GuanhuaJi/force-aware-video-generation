@@ -6,11 +6,14 @@
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
-REPO_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(REPO_DIR / "third_party" / "gripper_detector"))
+GRIPPER_DETECTOR_DIR = Path(
+    os.environ.get("GRIPPER_DETECTOR_DIR", "/workspace/Gripper_detector")
+).expanduser()
+sys.path.insert(0, str(GRIPPER_DETECTOR_DIR))
 
 import cv2
 import torch
@@ -27,7 +30,7 @@ def main():
     args = ap.parse_args()
 
     cfg = get_cfg()
-    gripper_dir = REPO_DIR / "third_party" / "gripper_detector"
+    gripper_dir = GRIPPER_DETECTOR_DIR
     cfg.merge_from_file(str(gripper_dir / "config" / "det_config.yaml"))
     cfg.MODEL.WEIGHTS = str(gripper_dir / "ckpt" / "model_final.pth")
     cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST = args.conf_thresh
