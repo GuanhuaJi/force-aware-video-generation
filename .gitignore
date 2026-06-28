@@ -1,12 +1,13 @@
 # Data captures
 capture_*/
 carrot*/
+wiping_*/
 ts/
 
 # Model checkpoints
 .checkpoints/
 
-# Third-party symlinks (recreate locally)
+# Third-party repos (clone locally, see README)
 third_party/
 
 # Python

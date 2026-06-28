@@ -25,23 +25,23 @@ Pipeline for analyzing manipulation videos: extracts gripper trajectory, contact
 The pipeline manages server lifetimes so only one large model is resident on the GPU at a time:
 
 - After step 2, `molmopoint` receives `POST /shutdown` and exits, freeing VRAM for TAPIP3D (step 6).
-- Before step 11, the pipeline launches `sam_audio_server.py` on demand (env `sam-audio`) and waits for it to become ready on `127.0.0.1:8766`.
-- `start_servers.sh` therefore only starts `molmopoint` and `sam2`; `sam-audio` is started on demand by the pipeline.
+- `start_servers.sh` starts only `molmopoint` and `sam2`.
+- `sam_audio_server.py` (`:8766`) is **not** started for you. Step 11 only checks that it is
+  reachable and aborts with an error if it is not — you must start it yourself in a separate
+  terminal (see [SAM-Audio](#sam-audio-step-11-optional)). A `launch_sam_audio_server()` helper
+  exists in `pipeline.py` but is currently unused.
 
 ## Setup
 
-### Prerequisites
+The pipeline drives several models, each in its own conda env, talking over local HTTP
+servers and subprocesses. Nothing below is bundled with this repo — you clone the
+third-party code, download the checkpoints, and build the envs yourself.
 
-The following conda environments are required:
+### Conda environments
 
-| Environment | Used by |
-|-------------|---------|
-| `base` | pipeline.py, calibrate_depth.py, detect_contact.py, transform_to_base.py, analyze_loudness.py |
-| `molmopoint` | molmopoint_server.py |
-| `sam2` | sam2_server.py |
-| `sam-audio` | sam_audio_server.py (auto-launched by pipeline at step 11) |
-| `gripper_det` | detect_gripper.py |
-| `tapip3d` | run_tapip3d.py |
+Each step runs in a specific env. The env names below are hard-coded in the code
+(`conda run -n <env>` in `pipeline.py`, and explicit interpreter paths in
+`start_servers.sh`), so create them with exactly these names.
 
 ### Model and external repo installs
 
@@ -68,6 +68,143 @@ Useful path variables:
 | `MEGASAM_INFERENCE` | MegaSAM inference script used by TAPIP3D depth estimation | TAPIP3D's default MegaSAM inference script location |
 | `GRIPPER_DETECTOR_DIR` | Gripper detector config and checkpoint lookup | `/workspace/Gripper_detector` |
 
+### Environment → script map
+
+| Environment | Used by | Notes |
+|-------------|---------|-------|
+| `base` | `pipeline.py`, `calibrate_depth.py`, `detect_contact.py`, `transform_to_base.py`, `analyze_loudness.py`, `apriltag_board_pose.py`, `extract_gripper_trajectory.py` | the env you launch `pipeline.py` from |
+| `molmopoint` | `molmopoint_server.py` (:8765) | |
+| `sam2` | `sam2_server.py` (:8767) | |
+| `gripper_det` | `detect_gripper.py` (subprocess) | |
+| `tapip3d` | `run_tapip3d.py` (subprocess) | |
+| `sam-audio` | `sam_audio_server.py` (:8766) | optional — only needed for steps 11–13 |
+
+### GPU / CUDA note (Blackwell, RTX PRO 6000 etc.)
+
+The third-party repos pin older stacks (e.g. TAPIP3D and Gripper_detector pin
+`torch==2.4.1`/`cu124` and Python 3.8). Those **do not run on Blackwell (sm_120)** GPUs.
+This setup was built for Blackwell using:
+
+- Python 3.10
+- `torch 2.7.0+cu128` (and matching `torchvision`/`torchaudio`)
+- a per-env CUDA 12.8 toolkit (`conda install -c nvidia cuda-toolkit=12.8`) because the
+  system `nvcc` is too old to compile `sm_120` kernels
+- `TORCH_CUDA_ARCH_LIST=12.0` when compiling CUDA extensions
+
+On older GPUs you can instead follow each repo's original pinned instructions.
+
+### Third-party repositories
+
+The external repos are **not** vendored here — clone them yourself. Their locations are
+configurable via the env vars in the table above (`TAPIP3D_DIR`, `GRIPPER_DETECTOR_DIR`,
+and `SAM2_DIR`, which defaults to the installed `sam2` package). They can live anywhere;
+this guide clones them into `third_party/` and points the env vars there.
+
+```bash
+cd third_party
+git clone https://github.com/facebookresearch/sam2.git           sam2
+git clone https://github.com/Dantong88/Gripper_detector          gripper_detector
+git clone --recursive https://github.com/zbw001/TAPIP3D          tapip3d
+cd ..
+
+# Point the pipeline at these clones (add to your shell profile or env):
+export GRIPPER_DETECTOR_DIR="$PWD/third_party/gripper_detector"
+export TAPIP3D_DIR="$PWD/third_party/tapip3d"
+# SAM2 is located automatically from the installed `sam2` package (see below);
+# set SAM2_DIR only if your checkpoint/config live elsewhere.
+```
+
+(`--recursive` matters for TAPIP3D: it pulls the `pointops2`, `megasam`, and `cotracker`
+submodules that get compiled below.)
+
+### Checkpoints
+
+| Model | File / location | Source |
+|-------|-----------------|--------|
+| SAM2 | `$SAM2_DIR/checkpoints/sam2_hiera_large.pt` (override with `SAM2_CHECKPOINT`) | `third_party/sam2/checkpoints/download_ckpts.sh` |
+| Gripper detector | `$GRIPPER_DETECTOR_DIR/ckpt/model_final.pth` | [Google Drive](https://drive.google.com/file/d/1qQV-yPZHqW9Z_eKR_U0aTnkcKpQ1em9V/view) (`gdown 1qQV-yPZHqW9Z_eKR_U0aTnkcKpQ1em9V -O model_final.pth`) |
+| TAPIP3D | `$TAPIP3D_DIR/checkpoints/tapip3d_final.pth` | https://huggingface.co/zbww/tapip3d/resolve/main/tapip3d_final.pth |
+| MolmoPoint | downloaded automatically by `transformers` | HF `allenai/MolmoPoint-8B` (override with `MOLMOPOINT_MODEL`) |
+| SAM-Audio | downloaded automatically | HF `facebook/sam-audio-large` (override with `SAM_AUDIO_MODEL`) |
+
+TAPIP3D also pulls MoGe / UniDepth / cotracker3 weights automatically at runtime (needs
+network access on the first run).
+
+### Environment install
+
+`base`:
+
+```bash
+conda create -n base python=3.10
+conda activate base
+pip install numpy opencv-python av scipy scikit-learn matplotlib pillow imageio \
+            pupil-apriltags requests
+```
+
+`sam2`:
+
+```bash
+conda create -n sam2 python=3.10
+conda activate sam2
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+pip install -e third_party/sam2          # installs the SAM-2 package + hydra/iopath deps
+```
+
+`molmopoint`:
+
+```bash
+conda create -n molmopoint python=3.10
+conda activate molmopoint
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+pip install transformers accelerate einops   # model auto-downloads on first run
+```
+
+`gripper_det` (detectron2 compiled from source):
+
+```bash
+conda create -n gripper_det python=3.10
+conda activate gripper_det
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+conda install -c nvidia cuda-toolkit=12.8
+pip install opencv-python
+export CUDA_HOME=$CONDA_PREFIX TORCH_CUDA_ARCH_LIST="12.0"
+pip install --no-build-isolation 'git+https://github.com/facebookresearch/detectron2.git'
+```
+
+`tapip3d` (compiles `pointops2` + `megasam`):
+
+```bash
+conda create -n tapip3d python=3.10
+conda activate tapip3d
+pip install torch==2.7.0 torchvision==0.22.0 torchaudio==2.7.0 "xformers==0.0.30" \
+            --index-url https://download.pytorch.org/whl/cu128
+pip install torch-scatter -f https://data.pyg.org/whl/torch-2.7.0+cu128.html
+pip install -r "$TAPIP3D_DIR/requirements.txt"
+conda install -c nvidia cuda-toolkit=12.8
+
+export CUDA_HOME=$CONDA_PREFIX TORCH_CUDA_ARCH_LIST="12.0"
+export LIBRARY_PATH=$CONDA_PREFIX/lib:$LIBRARY_PATH
+
+cd "$TAPIP3D_DIR/third_party/pointops2"     && python setup.py install && cd -
+cd "$TAPIP3D_DIR/third_party/megasam/base"  && python setup.py install && cd -
+```
+
+> **megasam + torch 2.7 patch:** megasam (and its bundled `lietorch`) call the removed
+> `Tensor.type()` API in their `AT_DISPATCH_*` macros, which fails to compile against
+> torch 2.7. Replace `.type()` with `.scalar_type()` in the dispatch calls under
+> `$TAPIP3D_DIR/third_party/megasam/base/` (the `.cu`/`.cpp` files in `src/`,
+> `thirdparty/lietorch/`, and `extras/`) before building. `.device().type()` calls are
+> fine and must be left alone.
+
+`sam-audio` (optional, only for steps 11–13):
+
+```bash
+conda create -n sam-audio python=3.10
+conda activate sam-audio
+pip install torch torchaudio torchcodec --index-url https://download.pytorch.org/whl/cu128
+pip install sam-audio                     # provides the `sam_audio` module (model auto-downloads)
+```
+
 ## Usage
 
 ### 1. Start servers
@@ -76,9 +213,35 @@ Useful path variables:
 bash start_servers.sh
 ```
 
-This starts MolmoPoint (:8765) and SAM2 (:8767). Wait for all servers to print "ready" before running the pipeline. `Ctrl+C` cleanly terminates all children.
+This starts MolmoPoint (:8765) and SAM2 (:8767). Wait for both servers to print "ready"
+before running the pipeline. `Ctrl+C` cleanly terminates all children.
 
-SAM-Audio (:8766) is **not** started by this script — the pipeline spawns it on demand (after MolmoPoint has been shut down) so they never occupy the GPU simultaneously.
+> **Env path:** `start_servers.sh` finds the env interpreters automatically from the active
+> conda install (`$CONDA_PREFIX`), so just activate conda first (`conda activate base`). It
+> also honours `$ENVS_ROOT` / `$CONDA_ENVS_DIRS` overrides and falls back to `/home/envs`.
+> If it can't locate them it exits with `missing env python`; in that case point it at the
+> right directory explicitly:
+> ```bash
+> ENVS_ROOT=$HOME/miniconda3/envs bash start_servers.sh
+> ```
+
+SAM-Audio (:8766) is **not** started by this script. If you are running steps 11–13, start
+it manually in a separate terminal first (see below); otherwise the pipeline will abort at
+step 11.
+
+### SAM-Audio (step 11, optional)
+
+Steps 11–13 (SAM-Audio separation → loudness → final PKL) require the SAM-Audio server
+running on `:8766`. Start it manually before running the pipeline:
+
+```bash
+conda run -n sam-audio python sam_audio_server.py
+```
+
+If you do not need audio loudness, there is currently no built-in flag to skip it — the
+pipeline runs steps 1–10 (gripper trajectory, contact, base-frame transform) and then
+fails at step 11 if `:8766` is not reachable. The geometry outputs from steps 1–10 are
+still written to the capture folder.
 
 ### 2. Run pipeline
 

@@ -13,6 +13,7 @@ Usage:
 import argparse
 import atexit
 import json
+import os
 import pickle
 import socket
 import subprocess
@@ -34,7 +35,32 @@ SAM_AUDIO_URL = "http://127.0.0.1:8766/separate"
 SAM_AUDIO_SHUTDOWN_URL = "http://127.0.0.1:8766/shutdown"
 SAM2_URL = "http://127.0.0.1:8767/segment"
 
-ENVS_ROOT = Path("/home/envs")
+def _resolve_envs_root():
+    """Best-effort location of the conda envs directory.
+
+    Order: $ENVS_ROOT override, first entry of $CONDA_ENVS_DIRS, the envs dir of
+    the active conda install ($CONDA_PREFIX), then a /home/envs fallback.
+    """
+    override = os.environ.get("ENVS_ROOT")
+    if override:
+        return Path(override)
+    envs_dirs = os.environ.get("CONDA_ENVS_DIRS", "")
+    first = next((p for p in envs_dirs.split(os.pathsep) if p.strip()), "")
+    if first:
+        return Path(first)
+    prefix = os.environ.get("CONDA_PREFIX")
+    if prefix:
+        p = Path(prefix)
+        # Running inside a named env (.../envs/<name>) -> envs root is the parent.
+        if p.parent.name == "envs":
+            return p.parent
+        # Otherwise treat the prefix as the base install (.../<conda>/envs).
+        if (p / "envs").is_dir():
+            return p / "envs"
+    return Path("/home/envs")
+
+
+ENVS_ROOT = _resolve_envs_root()
 SAM_AUDIO_PY = ENVS_ROOT / "sam-audio" / "bin" / "python"
 SAM_AUDIO_SERVER = REPO_DIR / "sam_audio_server.py"
 
@@ -638,8 +664,8 @@ def main():
         if not _port_open("127.0.0.1", 8766):
             raise RuntimeError(
                 "sam-audio server not reachable on 127.0.0.1:8766. "
-                "Start it manually: /home/envs/sam-audio/bin/python "
-                "/home/force-aware-video-generation/sam_audio_server.py")
+                "Start it manually, e.g.: "
+                f"conda run -n sam-audio python {SAM_AUDIO_SERVER}")
         log("step 11: sam-audio server reachable on :8766")
 
         # Resolve which mask to send to SAM-Audio.

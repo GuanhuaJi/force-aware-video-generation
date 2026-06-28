@@ -13,9 +13,19 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # which makes signal-based cleanup unreliable. Direct invocation gives us
 # bash → python, and PID management is trivial.
 #
-# Let CONDA_ENVS_DIRS (set by /home/env-home.sh) pick the right envs; fall
-# back to /home/envs when unset.
-envs_root="${CONDA_ENVS_DIRS%%:*}"
+# Resolve the conda envs directory, in order:
+#   1. $ENVS_ROOT override
+#   2. first entry of $CONDA_ENVS_DIRS
+#   3. the envs dir of the active conda install ($CONDA_PREFIX)
+#   4. /home/envs fallback
+envs_root="${ENVS_ROOT:-${CONDA_ENVS_DIRS%%:*}}"
+if [ -z "$envs_root" ] && [ -n "$CONDA_PREFIX" ]; then
+    if [ "$(basename "$(dirname "$CONDA_PREFIX")")" = "envs" ]; then
+        envs_root="$(dirname "$CONDA_PREFIX")"     # inside .../envs/<name>
+    elif [ -d "$CONDA_PREFIX/envs" ]; then
+        envs_root="$CONDA_PREFIX/envs"             # base install
+    fi
+fi
 : "${envs_root:=/home/envs}"
 MOLMO_PY="$envs_root/molmopoint/bin/python"
 SAM2_PY="$envs_root/sam2/bin/python"
