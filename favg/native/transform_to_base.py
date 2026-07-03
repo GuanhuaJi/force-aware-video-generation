@@ -78,23 +78,16 @@ def draw_2d_view(ax, centroids, keyframes, axis1, axis2, label1, label2, title,
     ax.grid(True, alpha=0.3)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--trajectory", required=True, help="camera-frame gripper_trajectory.npz")
-    ap.add_argument("--contact", default="", help="camera-frame contact.npz (optional)")
-    ap.add_argument("--t-robot-camera", required=True, help="T_robot_camera JSON from apriltag")
-    ap.add_argument("--output", required=True, help="output base-frame trajectory .npz")
-    ap.add_argument("--vis-output", required=True, help="output visualization .png (base name, will create 4 files)")
-    args = ap.parse_args()
+def run(trajectory, t_robot_camera, output, vis_output, contact=""):
 
     # --- Load data ---
-    traj = np.load(args.trajectory)
+    traj = np.load(trajectory)
     R_cam = traj["rotations"]  # (T, 3, 3)
     t_cam = traj["translations"]  # (T, 3)
     gripper_coords_cam = traj["gripper_coords"]  # (T, n_gripper, 3)
     residuals = traj["residuals"]
 
-    with open(args.t_robot_camera) as f:
+    with open(t_robot_camera) as f:
         T_robot_camera = np.array(json.load(f)["T_robot_camera"])  # (4, 4)
 
     R_rc = T_robot_camera[:3, :3]  # rotation: camera -> robot base
@@ -135,8 +128,8 @@ def main():
     contact_normals_base = None
     contact_flags = None
     contact_centers_base = None
-    if args.contact and Path(args.contact).exists():
-        contact_data = np.load(args.contact)
+    if contact and Path(contact).exists():
+        contact_data = np.load(contact)
         contact_flags = contact_data["contact_flags"]  # (T_contact,)
         contact_normals_cam = contact_data["contact_normals"]  # (T_contact, 3)
         contact_centers_cam = contact_data["contact_centers_3d"]  # (T_contact, 3)
@@ -157,7 +150,7 @@ def main():
         keyframes = list(range(T_frames))
 
     # --- Save ---
-    output_path = Path(args.output)
+    output_path = Path(output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     save_dict = dict(
         rotations=R_base,
@@ -175,7 +168,7 @@ def main():
     print(f"Saved base-frame trajectory -> {output_path}")
 
     # --- Visualization 1: 3D view ---
-    vis_base = Path(args.vis_output)
+    vis_base = Path(vis_output)
     vis_base.parent.mkdir(parents=True, exist_ok=True)
 
     fig = plt.figure(figsize=(12, 10))
@@ -258,6 +251,17 @@ def main():
     for kf in keyframes:
         c = centroids_rel[kf]
         print(f"  frame {kf}: displacement=[{c[0]:.4f}, {c[1]:.4f}, {c[2]:.4f}]")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--trajectory", required=True, help="camera-frame gripper_trajectory.npz")
+    ap.add_argument("--contact", default="", help="camera-frame contact.npz (optional)")
+    ap.add_argument("--t-robot-camera", required=True, help="T_robot_camera JSON from apriltag")
+    ap.add_argument("--output", required=True, help="output base-frame trajectory .npz")
+    ap.add_argument("--vis-output", required=True, help="output visualization .png (base name, will create 4 files)")
+    args = ap.parse_args()
+    run(**vars(args))
 
 
 if __name__ == "__main__":

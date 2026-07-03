@@ -1,104 +1,100 @@
 # Force-Aware Video Generation
 
-Pipeline for analyzing manipulation videos: extracts gripper trajectory, contact forces, and audio loudness from RGB-D video, all in the robot base frame.
+Pipeline for analyzing manipulation videos: extracts gripper trajectory, contact
+forces, and audio loudness from RGB-D video, all in the robot base frame.
 
-## Pipeline Steps
+One command runs everything:
 
-| Step | Name | Server/Subprocess | Description |
-|------|------|-------------------|-------------|
-| 1 | `extract_frame` | local | Extract first frame from video |
-| 2 | `molmopoint` | server :8765 | Locate object A and object B in the first frame using MolmoPoint |
-| 3 | `overlay` | local | Draw detected points on the first frame |
-| 4 | `sam2` | server :8767 | SAM2 video segmentation for object A and object B (point prompt) |
-| 5 | `gripper` | subprocess | Detect gripper bounding box + SAM2 segmentation (box prompt) |
-| 6 | `tapip3d` | subprocess | 3D point tracking within masked regions using TAPIP3D |
-| 7 | `calibrate` | subprocess | Align TAPIP3D depth estimates with ground-truth depth sensor data (optional vertical-tilt correction) |
-| 8 | `gripper_pose` | subprocess | AprilTag camera-to-base calibration + gripper 6DoF trajectory extraction |
-| 9 | `contact` | subprocess | Detect per-frame contact between object A and object B (normals + centers) |
-| 10 | `base_transform` | subprocess | Transform gripper trajectory and contact normals from camera frame to robot base frame |
-| 11 | `sam_audio` | server :8766 | SAM-Audio target-audio separation guided by a text prompt and a SAM2 mask |
-| 12 | `loudness` | local | Per-frame LUFS loudness analysis on the SAM-Audio target wav |
-| 13 | `assemble_pkl` | local | Assemble trajectory, contact forces, and loudness into a single `pipeline_outputs.pkl` |
+```bash
+python pipeline.py wiping_20/1_1 --object-a "white towel" --object-b "wooden table"
+```
 
-### VRAM-aware server management
+There are no servers to start and no VRAM to babysit. Model workers spawn on
+demand in their own conda envs, GPU-heavy models never coexist, and steps whose
+outputs already exist are skipped — re-running only redoes what's missing.
 
-The pipeline manages server lifetimes so only one large model is resident on the GPU at a time:
+## Architecture
 
-- After step 2, `molmopoint` receives `POST /shutdown` and exits, freeing VRAM for TAPIP3D (step 6).
-- `start_servers.sh` starts only `molmopoint` and `sam2`.
-- `sam_audio_server.py` (`:8766`) is **not** started for you. Step 11 only checks that it is
-  reachable and aborts with an error if it is not — you must start it yourself in a separate
-  terminal (see [SAM-Audio](#sam-audio-step-11-optional)). A `launch_sam_audio_server()` helper
-  exists in `pipeline.py` but is currently unused.
+Two collaboration modes, nothing else:
+
+1. **In-process function calls** — steps that live in the base env
+   (`favg/native/`: depth calibration, AprilTag pose, trajectory extraction,
+   contact detection, base transform, loudness, PKL assembly). No subprocesses,
+   no argument re-serialization; plain importable `run()` functions (each still
+   has a CLI shim for standalone debugging).
+
+2. **Model workers** — the five models that need their own conda env
+   (`favg/models/`: MolmoPoint, SAM2, gripper detector, TAPIP3D, SAM-Audio).
+   Each is a module with `load()` + `HANDLERS`, hosted by the generic
+   `favg/host.py` inside its env and driven over a stdio JSON-lines protocol.
+   `favg/pool.py` owns all lifecycles: spawn on first use, reuse across calls
+   and captures, auto-kill at exit, and **GPU exclusivity** — the heavy models
+   (MolmoPoint 33GB, TAPIP3D, SAM-Audio) evict each other automatically.
+
+All data between steps flows through files in the capture folder
+(`favg/layout.py` is the single source of truth for every path). The steps form
+an artifact DAG (`favg/steps.py`): a step runs only when its outputs are
+missing, so resume is automatic — delete an artifact, or pass `--from STEP` /
+`--force`, to recompute.
+
+### Pipeline steps
+
+| # | Step | Runs as | Description |
+|---|------|---------|-------------|
+| 1 | `truncate` | native | Drop frame 0 of video.mp4 (+ matching audio slice) |
+| 2 | `extract_frame` | native | Extract first frame |
+| 3 | `molmopoint` | worker `molmopoint` | Locate object A and B in the first frame |
+| 4 | `overlay` | native | Draw detected points on the first frame |
+| 5 | `sam2` | worker `sam2` | SAM2 video segmentation for A and B (point prompt) |
+| 6 | `gripper` | workers `gripper` + `sam2` | Detect gripper box + SAM2 segmentation (box prompt) |
+| 7 | `tapip3d` | worker `tapip3d` | 3D point tracking within masked regions |
+| 8 | `calibrate` | native | Align TAPIP3D depth with the depth sensor (optional `--vertical-tilt`) |
+| 9 | `gripper_pose` | native | AprilTag camera-to-base calibration + gripper 6DoF trajectory |
+| 10 | `contact` | native | Per-frame contact between A and B (normals + centers) |
+| 11 | `base_transform` | native | Transform trajectory + contact normals to robot base frame |
+| 12 | `sam_audio` | worker `sam_audio` | Target-audio separation (skip with `--skip-sam-audio`) |
+| 13 | `loudness` | native | Per-frame LUFS loudness (on separated target, or original audio when skipped) |
+| 14 | `assemble_pkl` | native | Final `pipeline_outputs.pkl` (trajectory + forces + loudness) |
+
+### Batch mode
+
+```bash
+python pipeline.py wiping_20/* --object-a "white towel" --object-b "wooden table" --skip-sam-audio
+```
+
+Batches run **stage-major**: each step over all captures before the next step,
+so every model is loaded exactly once per batch (not once per capture).
 
 ## Setup
 
-The pipeline drives several models, each in its own conda env, talking over local HTTP
-servers and subprocesses. Nothing below is bundled with this repo — you clone the
-third-party code, download the checkpoints, and build the envs yourself.
-
 ### Conda environments
 
-Each step runs in a specific env. The env names below are hard-coded in the code
-(`conda run -n <env>` in `pipeline.py`, and explicit interpreter paths in
-`start_servers.sh`), so create them with exactly these names.
+Env names are fixed in `favg/pool.py`; create them with exactly these names.
+The pipeline finds them via the active conda install (`$CONDA_PREFIX`), or
+`$ENVS_ROOT` / `$CONDA_ENVS_DIRS` overrides.
 
-### Model and external repo installs
-
-This repository does not vendor external model repositories. Install the model
-packages/checkpoints in their own conda environments, then point the pipeline at
-the local installs with environment variables when needed.
-
-| Component | Expected install |
-|-----------|------------------|
-| MolmoPoint | Install in the `molmopoint` conda environment. `molmopoint_server.py` loads `allenai/MolmoPoint-8B` by default, or `MOLMOPOINT_MODEL` if set. |
-| SAM2 | Install the SAM2 repo/package in the `sam2` conda environment and download the SAM2 checkpoint. Set `SAM2_CHECKPOINT` if the checkpoint is not at `$SAM2_DIR/checkpoints/sam2_hiera_large.pt`. |
-| SAM-Audio | Install in the `sam-audio` conda environment. `sam_audio_server.py` loads `facebook/sam-audio-large` by default, or `SAM_AUDIO_MODEL` if set. |
-| TAPIP3D | Install the TAPIP3D repo in the `tapip3d` conda environment and download its checkpoint. Set `TAPIP3D_DIR` if it is not at `/workspace/TAPIP3D`. |
-| Gripper Detector | Clone/install [`Dantong88/Gripper_detector`](https://github.com/Dantong88/Gripper_detector) in the `gripper_det` conda environment. Set `GRIPPER_DETECTOR_DIR` if it is not at `/workspace/Gripper_detector`. |
-
-Useful path variables:
-
-| Variable | Used by | Default |
-|----------|---------|---------|
-| `SAM2_DIR` | SAM2 checkpoint lookup | installed `sam2` package parent |
-| `SAM2_CONFIG_DIR` | SAM2 Hydra config lookup | installed `sam2/configs` package directory |
-| `SAM2_CHECKPOINT` | SAM2 model weights | `$SAM2_DIR/checkpoints/sam2_hiera_large.pt` |
-| `TAPIP3D_DIR` | TAPIP3D source repo and checkpoint lookup | `/workspace/TAPIP3D` |
-| `MEGASAM_INFERENCE` | MegaSAM inference script used by TAPIP3D depth estimation | TAPIP3D's default MegaSAM inference script location |
-| `GRIPPER_DETECTOR_DIR` | Gripper detector config and checkpoint lookup | `/workspace/Gripper_detector` |
-
-### Environment → script map
-
-| Environment | Used by | Notes |
-|-------------|---------|-------|
-| `base` | `pipeline.py`, `calibrate_depth.py`, `detect_contact.py`, `transform_to_base.py`, `analyze_loudness.py`, `apriltag_board_pose.py`, `extract_gripper_trajectory.py` | the env you launch `pipeline.py` from |
-| `molmopoint` | `molmopoint_server.py` (:8765) | |
-| `sam2` | `sam2_server.py` (:8767) | |
-| `gripper_det` | `detect_gripper.py` (subprocess) | |
-| `tapip3d` | `run_tapip3d.py` (subprocess) | |
-| `sam-audio` | `sam_audio_server.py` (:8766) | optional — only for step 11; skip with `--skip-sam-audio` |
+| Environment | Hosts | Notes |
+|-------------|-------|-------|
+| `base` | `pipeline.py` + all native steps | the env you launch from |
+| `molmopoint` | MolmoPoint worker | |
+| `sam2` | SAM2 worker | |
+| `gripper_det` | gripper detector worker | |
+| `tapip3d` | TAPIP3D worker | |
+| `sam-audio` | SAM-Audio worker | optional — only without `--skip-sam-audio` |
 
 ### GPU / CUDA note (Blackwell, RTX PRO 6000 etc.)
 
-The third-party repos pin older stacks (e.g. TAPIP3D and Gripper_detector pin
-`torch==2.4.1`/`cu124` and Python 3.8). Those **do not run on Blackwell (sm_120)** GPUs.
-This setup was built for Blackwell using:
-
-- Python 3.10
-- `torch 2.7.0+cu128` (and matching `torchvision`/`torchaudio`)
-- a per-env CUDA 12.8 toolkit (`conda install -c nvidia cuda-toolkit=12.8`) because the
-  system `nvcc` is too old to compile `sm_120` kernels
-- `TORCH_CUDA_ARCH_LIST=12.0` when compiling CUDA extensions
-
-On older GPUs you can instead follow each repo's original pinned instructions.
+The third-party repos pin older stacks (e.g. `torch==2.4.1`/cu124, Python 3.8)
+that **do not run on Blackwell (sm_120)**. This setup was built for Blackwell
+with: Python 3.10, `torch 2.7.0+cu128`, a per-env CUDA 12.8 toolkit
+(`conda install -c nvidia cuda-toolkit=12.8` — the system nvcc is too old for
+sm_120), and `TORCH_CUDA_ARCH_LIST=12.0` when compiling extensions. On older
+GPUs, follow each repo's original pinned instructions instead.
 
 ### Third-party repositories
 
-The external repos are **not** vendored here — clone them yourself. Their locations are
-configurable via the env vars in the table above (`TAPIP3D_DIR`, `GRIPPER_DETECTOR_DIR`,
-and `SAM2_DIR`, which defaults to the installed `sam2` package). They can live anywhere;
-this guide clones them into `third_party/` and points the env vars there.
+Not vendored — clone them anywhere and point the env vars at them (this guide
+uses `third_party/`, which is gitignored):
 
 ```bash
 cd third_party
@@ -107,63 +103,62 @@ git clone https://github.com/Dantong88/Gripper_detector          gripper_detecto
 git clone --recursive https://github.com/zbw001/TAPIP3D          tapip3d
 cd ..
 
-# Point the pipeline at these clones (add to your shell profile or env):
 export GRIPPER_DETECTOR_DIR="$PWD/third_party/gripper_detector"
 export TAPIP3D_DIR="$PWD/third_party/tapip3d"
-# SAM2 is located automatically from the installed `sam2` package (see below);
-# set SAM2_DIR only if your checkpoint/config live elsewhere.
+# SAM2 is located from the installed `sam2` package automatically;
+# override with SAM2_DIR / SAM2_CHECKPOINT / SAM2_MODEL_CFG if needed.
 ```
 
-(`--recursive` matters for TAPIP3D: it pulls the `pointops2`, `megasam`, and `cotracker`
-submodules that get compiled below.)
+(`--recursive` matters for TAPIP3D: it pulls the `pointops2`, `megasam`, and
+`cotracker` submodules that get compiled below.)
 
 ### Checkpoints
 
 | Model | File / location | Source |
 |-------|-----------------|--------|
-| SAM2 | `$SAM2_DIR/checkpoints/sam2_hiera_large.pt` (override with `SAM2_CHECKPOINT`) | `third_party/sam2/checkpoints/download_ckpts.sh` |
+| SAM2 | `$SAM2_DIR/checkpoints/sam2_hiera_large.pt` | `third_party/sam2/checkpoints/download_ckpts.sh` |
 | Gripper detector | `$GRIPPER_DETECTOR_DIR/ckpt/model_final.pth` | [Google Drive](https://drive.google.com/file/d/1qQV-yPZHqW9Z_eKR_U0aTnkcKpQ1em9V/view) (`gdown 1qQV-yPZHqW9Z_eKR_U0aTnkcKpQ1em9V -O model_final.pth`) |
 | TAPIP3D | `$TAPIP3D_DIR/checkpoints/tapip3d_final.pth` | https://huggingface.co/zbww/tapip3d/resolve/main/tapip3d_final.pth |
-| MolmoPoint | downloaded automatically by `transformers` | HF `allenai/MolmoPoint-8B` (override with `MOLMOPOINT_MODEL`) |
-| SAM-Audio | downloaded automatically | HF `facebook/sam-audio-large` (override with `SAM_AUDIO_MODEL`) |
+| Depth-Anything V1 (megasam) | `$TAPIP3D_DIR/third_party/megasam/Depth-Anything/checkpoints/depth_anything_vitl14.pth` | https://huggingface.co/spaces/LiheYoung/Depth-Anything/resolve/main/checkpoints/depth_anything_vitl14.pth |
+| RAFT (megasam) | `$TAPIP3D_DIR/third_party/megasam/cvd_opt/raft-things.pth` | `raft-things.pth` from the official [RAFT models.zip](https://dl.dropboxusercontent.com/s/4j4z58wuv8o0mfz/models.zip) |
+| MolmoPoint | auto-downloaded by `transformers` | HF `allenai/MolmoPoint-8B` (override: `MOLMOPOINT_MODEL`) |
+| SAM-Audio | auto-downloaded | HF `facebook/sam-audio-large` (override: `SAM_AUDIO_MODEL`) |
 
-TAPIP3D also pulls MoGe / UniDepth / cotracker3 weights automatically at runtime (needs
-network access on the first run).
+The Depth-Anything V1 and RAFT checkpoints are required even in RGB-D mode —
+megasam's `inference.py` always runs its full stack (DAV1 + UniDepth + camera
+tracking + RAFT flow + CVD). TAPIP3D additionally pulls MoGe / UniDepth /
+cotracker3 weights at runtime on first use (needs network access).
 
 ### Environment install
 
 `base`:
 
 ```bash
-conda create -n base python=3.10
-conda activate base
-pip install numpy opencv-python av scipy scikit-learn matplotlib pillow imageio \
-            pupil-apriltags requests
-```
-
-`sam2`:
-
-```bash
-conda create -n sam2 python=3.10
-conda activate sam2
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
-pip install -e third_party/sam2          # installs the SAM-2 package + hydra/iopath deps
+conda create -n base python=3.10 && conda activate base
+pip install numpy opencv-python av scipy scikit-learn matplotlib pillow \
+            imageio pupil-apriltags pyloudnorm
 ```
 
 `molmopoint`:
 
 ```bash
-conda create -n molmopoint python=3.10
-conda activate molmopoint
+conda create -n molmopoint python=3.10 && conda activate molmopoint
 pip install torch --index-url https://download.pytorch.org/whl/cu128
-pip install transformers accelerate einops   # model auto-downloads on first run
+pip install transformers accelerate einops
+```
+
+`sam2`:
+
+```bash
+conda create -n sam2 python=3.10 && conda activate sam2
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+pip install -e third_party/sam2
 ```
 
 `gripper_det` (detectron2 compiled from source):
 
 ```bash
-conda create -n gripper_det python=3.10
-conda activate gripper_det
+conda create -n gripper_det python=3.10 && conda activate gripper_det
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 conda install -c nvidia cuda-toolkit=12.8
 pip install opencv-python
@@ -174,8 +169,7 @@ pip install --no-build-isolation 'git+https://github.com/facebookresearch/detect
 `tapip3d` (compiles `pointops2` + `megasam`):
 
 ```bash
-conda create -n tapip3d python=3.10
-conda activate tapip3d
+conda create -n tapip3d python=3.10 && conda activate tapip3d
 pip install torch==2.7.0 torchvision==0.22.0 torchaudio==2.7.0 "xformers==0.0.30" \
             --index-url https://download.pytorch.org/whl/cu128
 pip install torch-scatter -f https://data.pyg.org/whl/torch-2.7.0+cu128.html
@@ -184,146 +178,99 @@ conda install -c nvidia cuda-toolkit=12.8
 
 export CUDA_HOME=$CONDA_PREFIX TORCH_CUDA_ARCH_LIST="12.0"
 export LIBRARY_PATH=$CONDA_PREFIX/lib:$LIBRARY_PATH
-
 cd "$TAPIP3D_DIR/third_party/pointops2"     && python setup.py install && cd -
 cd "$TAPIP3D_DIR/third_party/megasam/base"  && python setup.py install && cd -
 ```
 
-> **megasam + torch 2.7 patch:** megasam (and its bundled `lietorch`) call the removed
-> `Tensor.type()` API in their `AT_DISPATCH_*` macros, which fails to compile against
-> torch 2.7. Replace `.type()` with `.scalar_type()` in the dispatch calls under
-> `$TAPIP3D_DIR/third_party/megasam/base/` (the `.cu`/`.cpp` files in `src/`,
-> `thirdparty/lietorch/`, and `extras/`) before building. `.device().type()` calls are
-> fine and must be left alone.
+> **megasam patches (apply before building):**
+> 1. *torch 2.7:* megasam (and its bundled `lietorch`) call the removed
+>    `Tensor.type()` API in their `AT_DISPATCH_*` macros. Replace `.type()`
+>    with `.scalar_type()` in the dispatch calls under
+>    `$TAPIP3D_DIR/third_party/megasam/base/` (the `.cu`/`.cpp` files in
+>    `src/`, `thirdparty/lietorch/`, and `extras/`). `.device().type()` calls
+>    are fine and must be left alone.
+> 2. *Blackwell:* `megasam/base/setup.py` hardcodes `-gencode` flags only up
+>    to `sm_90` (it ignores `TORCH_CUDA_ARCH_LIST`) — add
+>    `'-gencode=arch=compute_120,code=sm_120',` after each `sm_90` line, or
+>    the DROID kernels die with "no kernel image is available".
+> 3. *xformers ≥ 0.0.26:* megasam's vendored UniDepth imports
+>    `NystromAttention` from the removed `xformers.components.attention`.
+>    Wrap the import in
+>    `$TAPIP3D_DIR/third_party/megasam/UniDepth/unidepth/layers/nystrom_attention.py`
+>    in `try/except ImportError` with an exact-SDPA fallback (same
+>    `(b, n, h, d)` call convention).
 
-`sam-audio` (optional, only for step 11 — not needed with `--skip-sam-audio`):
+`sam-audio` (optional):
 
 ```bash
-conda create -n sam-audio python=3.10
-conda activate sam-audio
+conda create -n sam-audio python=3.10 && conda activate sam-audio
 pip install torch torchaudio torchcodec --index-url https://download.pytorch.org/whl/cu128
-pip install sam-audio                     # provides the `sam_audio` module (model auto-downloads)
+pip install sam-audio
 ```
 
 ## Usage
 
-### 1. Start servers
-
 ```bash
-bash start_servers.sh
+python pipeline.py <capture...> --object-a "..." --object-b "..." [options]
 ```
 
-This starts MolmoPoint (:8765) and SAM2 (:8767). Wait for both servers to print "ready"
-before running the pipeline. `Ctrl+C` cleanly terminates all children.
+The capture folder must contain `video.mp4`, `depth.npy`, `april_tag_image.png`.
 
-> **Env path:** `start_servers.sh` finds the env interpreters automatically from the active
-> conda install (`$CONDA_PREFIX`), so just activate conda first (`conda activate base`). It
-> also honours `$ENVS_ROOT` / `$CONDA_ENVS_DIRS` overrides and falls back to `/home/envs`.
-> If it can't locate them it exits with `missing env python`; in that case point it at the
-> right directory explicitly:
-> ```bash
-> ENVS_ROOT=$HOME/miniconda3/envs bash start_servers.sh
-> ```
-
-SAM-Audio (:8766) is **not** started by this script. If you want the SAM-Audio separation
-step, start it manually in a separate terminal first (see below); otherwise run the
-pipeline with `--skip-sam-audio`, or it will abort at step 11.
-
-### SAM-Audio (step 11, optional)
-
-SAM-Audio separation (step 11) requires the SAM-Audio server running on `:8766`. Start it
-manually before running the pipeline:
-
-```bash
-conda run -n sam-audio python sam_audio_server.py
-```
-
-Don't need the separated audio? Pass `--skip-sam-audio` — step 11 is skipped entirely (no
-server, no `sam-audio` env needed), loudness (step 12) is computed on the original video's
-audio track instead of the separated target, and the final PKL is still produced. Without
-the flag, the pipeline fails at step 11 if `:8766` is not reachable.
-
-### 2. Run pipeline
-
-```bash
-python pipeline.py \
-    /path/to/capture_folder \
-    --object-a "yellow peeler" \
-    --object-b "white radish"
-```
-
-The capture folder must contain:
-- `video.mp4` - input video
-- `depth.npy` - depth data from depth sensor
-- `april_tag_image.png` - AprilTag calibration image
-
-### 3. Resume from a specific step
-
-```bash
-python pipeline.py \
-    /path/to/capture_folder \
-    --object-a "yellow peeler" \
-    --object-b "white radish" \
-    --start-from gripper
-```
-
-Skipped steps load results from the previous `pipeline_result.json`.
-
-### Pipeline options
+If AprilTag detection fails on your calibration image, drop a hand-made
+`T_robot_camera.json` (`{"T_robot_camera": [[...4x4...]]}`) into the capture
+folder — the `gripper_pose` step uses it instead of running detection.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--start-from` | `extract_frame` | Resume from this step (see the pipeline step table above) |
+| `--from STEP` | — | force STEP and everything after it to re-run |
+| `--force` | off | re-run every step even if outputs exist |
+| `--skip-sam-audio` | off | skip SAM-Audio (no `sam-audio` env needed); loudness uses the original audio track |
 | `--subsample-factor` | 6 | TAPIP3D: keep every Nth frame |
 | `--grid-spacing` | 8 | TAPIP3D: query point density within masks |
-| `--vertical-tilt` | off | Fit depth offset as a linear function of pixel row to cancel the top-biased-far / bottom-biased-near tilt in monocular depth |
-| `--sam-audio-description` | `"the sound of {object_a} and {object_b}"` | Text prompt for SAM-Audio separation |
-| `--sam-audio-mask` | `union` | Which SAM2 mask guides SAM-Audio: `none`, `object_a`, `object_b`, `gripper`, or `union` (object_a ∪ object_b ∪ gripper) |
-| `--skip-sam-audio` | off | Skip SAM-Audio separation (step 11, no `:8766` server needed); loudness (step 12) is computed on the original video audio track and the final PKL is still produced |
+| `--vertical-tilt` | off | calibrate: remove the top-far/bottom-near tilt in monocular depth |
+| `--sam-audio-description` | `"the sound of {a} and {b}"` | SAM-Audio text prompt |
+| `--sam-audio-mask` | `union` | mask guiding SAM-Audio: `none`/`object_a`/`object_b`/`gripper`/`union` |
+
+Debugging a single model without the pipeline:
+
+```bash
+python tools/call_worker.py gripper detect '{"image_path": "/abs/frame.png"}'
+python tools/call_worker.py molmopoint point \
+    '{"image_path": "/abs/frame.png", "prompt": "point to the towel"}'
+```
+
+Debugging a single native step: every `favg/native/*.py` still runs standalone,
+e.g. `python favg/native/calibrate_depth.py --result ... --depth-gt ...`.
 
 ## Outputs
 
-All outputs are saved in the capture folder:
+All outputs live in the capture folder:
 
 ```
-capture_folder/
+capture/
   pipeline_result.json          # All paths + timings
   pipeline_outputs.pkl          # Final PKL (trajectory + forces + loudness)
+  points.json                   # MolmoPoint detections (step 3 artifact)
+  gripper_boxes.json            # Gripper detections (step 6 artifact)
   T_robot_camera.json           # Camera-to-base transform from AprilTag
+  video_truncated.mp4           # Input with frame 0 dropped
   overlays/
-    first_frame.png             # First frame of the video
-    points.png                  # Object A (red) + B (blue) points
-    gripper.png                 # Gripper bounding boxes (green)
-    depth_calibration.png       # Depth calibration visualization
-    gripper_trajectory.png      # Gripper trajectory (camera frame)
-    gripper_pose.mp4            # Gripper pose overlay on video
-    gripper_base_3d.png         # 3D trajectory + force vectors (base frame)
-    gripper_base_top.png        # Top view (XY)
-    gripper_base_front.png      # Front view (XZ)
-    gripper_base_side.png       # Side view (YZ)
-    contact.mp4                 # Contact detection overlay on video
-    loudness.png                # LUFS + linearized loudness plot
+    first_frame.png  points.png  gripper.png
+    object_a_mask.mp4  object_a_overlay.mp4  (same for b / gripper)
+    depth_calibration.png  gripper_trajectory.png  gripper_pose.mp4
+    gripper_base_{3d,top,front,side}.png  contact.mp4  loudness.png
   masks/
-    object_a.npz                # Object A video mask (bool, [N,1,H,W])
-    object_b.npz                # Object B video mask
-    gripper.npz                 # Gripper video mask
+    object_a.npz  object_b.npz  gripper.npz     # bool [N,1,H,W]
+    sam_audio_union.npz                          # only with --sam-audio-mask=union
   tracking/
-    result.npz                  # TAPIP3D raw 3D tracking
-    calibrated_result.npz       # Depth-calibrated tracking
-    gripper_trajectory.npz      # Gripper trajectory (camera frame)
-    gripper_trajectory_base.npz # Gripper trajectory (base frame)
-    contact.npz                 # Per-frame contact detection results
+    result.npz  calibrated_result.npz
+    gripper_trajectory.npz  gripper_trajectory_base.npz  contact.npz
   audio/
-    video_target.wav            # SAM-Audio: separated target audio (prompt-matched)
-    video_residual.wav          # SAM-Audio: residual (everything else)
-    loudness.npz                # Per-frame LUFS + linearized loudness (computed on video_target.wav)
-  masks/
-    sam_audio_union.npz         # object_a ∪ object_b ∪ gripper mask, only when --sam-audio-mask=union
+    video_target.wav  video_residual.wav        # SAM-Audio separation
+    loudness.npz
 ```
 
 ### PKL format (`pipeline_outputs.pkl`)
-
-The final PKL contains per-frame trajectory, contact forces, and audio loudness:
 
 ```python
 {
@@ -334,54 +281,42 @@ The final PKL contains per-frame trajectory, contact forces, and audio loudness:
         {
             "frame_index": 0,
             "time_sec": 0.0,
-            "pose_matrix_4x4_base_rel_to_frame0": np.array((4,4)),  # Gripper pose in base frame
-            "raw_forces_before_gating": [                            # Empty list if no contact
+            "pose_matrix_4x4_base_rel_to_frame0": np.array((4,4)),
+            "raw_forces_before_gating": [        # empty list if no contact
                 {
-                    "center_xyz_base": np.array((3,)),     # Contact center (base frame)
-                    "direction_xyz_base": np.array((3,)),   # Contact normal (base frame)
-                    "num_pairs": 60,                        # Number of contacting point pairs
-                    "mean_pair_distance_m": 0.003,          # Mean distance of close pairs
-                    "importance_score": 12000.0,             # num_pairs * 200
+                    "center_xyz_base": np.array((3,)),
+                    "direction_xyz_base": np.array((3,)),
+                    "num_pairs": 60,
+                    "mean_pair_distance_m": 0.003,
+                    "importance_score": 12000.0,   # num_pairs * 200
                 }
             ],
-            "original_audio_lufs": -48.3,                  # LUFS loudness
-            "original_audio_linear_loudness": 4.5,          # Linearized loudness
+            "original_audio_lufs": -48.3,
+            "original_audio_linear_loudness": 4.5,
         },
         ...
     ]
 }
 ```
 
-## Servers
-
-Each server loads its model once and stays running for repeated queries.
-
-| Server | Port | Endpoint | Input | Output |
-|--------|------|----------|-------|--------|
-| MolmoPoint | 8765 | POST /infer | image_path, prompt | points |
-| SAM2 | 8767 | POST /segment | video_path, points/box, output_path | mask .npz |
-| SAM-Audio | 8766 | POST /separate | video_path, description, mask_path, output_dir | target.wav + residual.wav |
-
-All three servers also accept `POST /shutdown`, which the pipeline uses to free GPU VRAM between stages.
-
-## File Structure
+## File structure
 
 ```
 force-aware-video-generation/
-  pipeline.py              # Main pipeline (13 steps)
-  start_servers.sh         # Launch molmopoint + sam2 servers
-  molmopoint_server.py     # MolmoPoint server (:8765)
-  molmopoint_client.py     # MolmoPoint standalone client
-  sam2_server.py           # SAM2 server (:8767)
-  sam_audio_server.py      # SAM-Audio server (:8766, launched on demand)
-  sam_audio_client.py      # SAM-Audio standalone client
-  detect_gripper.py        # Gripper detection (subprocess)
-  run_tapip3d.py           # TAPIP3D tracking (subprocess)
-  calibrate_depth.py       # Depth calibration (supports --vertical-tilt)
-  apriltag_board_pose.py   # AprilTag camera-to-base calibration (Umeyama, partial-tag tolerant)
-  extract_gripper_trajectory.py  # Gripper 6DoF trajectory extraction
-  detect_contact.py        # Contact detection between objects
-  transform_to_base.py     # Camera-to-base frame transform
-  analyze_loudness.py      # Audio loudness analysis
-  visualize_pointcloud.py  # Point-cloud visualization helper
+  pipeline.py            # CLI entry point — the only thing you run
+  favg/
+    config.py            # repo paths, env resolution, tunable constants
+    layout.py            # CaptureLayout: every capture-folder path
+    media.py             # video/image helpers (truncate, overlays, fps)
+    host.py              # generic worker host (runs inside foreign envs)
+    pool.py              # worker lifecycle + GPU exclusivity
+    steps.py             # the artifact DAG + driver
+    models/              # model workers: molmopoint, sam2, gripper, tapip3d, sam_audio
+    native/              # base-env steps: calibrate_depth, apriltag_pose,
+                         #   extract_gripper_trajectory, detect_contact,
+                         #   transform_to_base, analyze_loudness
+  tools/
+    call_worker.py       # poke any model worker directly
+    ...                  # one-off analysis/debug scripts
+  third_party/           # (gitignored) cloned external repos
 ```

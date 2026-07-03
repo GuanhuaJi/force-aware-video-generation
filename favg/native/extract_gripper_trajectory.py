@@ -41,21 +41,12 @@ def fit_rigid_transform(P, Q):
     return R, t
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--calibrated", required=True, help="calibrated_result.npz")
-    ap.add_argument("--original", required=True, help="original (uncalibrated) result.npz for projection")
-    ap.add_argument("--gripper-mask", required=True, help="gripper mask .npz")
-    ap.add_argument("--video", required=True, help="original video.mp4 for overlay")
-    ap.add_argument("--output", required=True, help="output trajectory .npz")
-    ap.add_argument("--vis-output", required=True, help="output visualization .png")
-    ap.add_argument("--overlay-output", required=True, help="output overlay .mp4")
-    ap.add_argument("--subsample-factor", type=int, default=6, help="frames subsample factor used in tracking")
-    args = ap.parse_args()
+def run(calibrated, original, gripper_mask, video, output,
+        vis_output, overlay_output, subsample_factor=6):
 
     # --- Load data ---
-    data_cal = np.load(args.calibrated)
-    data_orig = np.load(args.original)
+    data_cal = np.load(calibrated)
+    data_orig = np.load(original)
     coords = data_cal["coords"]  # (T, N, 3) calibrated
     visibs = data_cal["visibs"]  # (T, N)
     depths = data_cal["depths"]  # (T, H_inf, W_inf)
@@ -68,7 +59,7 @@ def main():
     T, N, _ = coords.shape
     _, H_inf, W_inf = depths.shape
 
-    mask_data = np.load(args.gripper_mask)
+    mask_data = np.load(gripper_mask)
     gripper_mask_full = mask_data["mask"]  # (N_frames, 1, H_orig, W_orig)
     H_orig, W_orig = gripper_mask_full.shape[2], gripper_mask_full.shape[3]
 
@@ -141,7 +132,7 @@ def main():
     print(f"Max residual:  {residuals.max()*100:.2f} cm")
 
     # --- Save trajectory ---
-    output_path = Path(args.output)
+    output_path = Path(output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(
         output_path,
@@ -173,7 +164,7 @@ def main():
             R_orig[t] = np.eye(3)
 
     # Read original video
-    video_frames = iio.imread(args.video, plugin="pyav")  # (T_full, H, W, 3)
+    video_frames = iio.imread(video, plugin="pyav")  # (T_full, H, W, 3)
     T_full, H_vid, W_vid, _ = video_frames.shape
 
     # Scale intrinsics from inference res to video res
@@ -187,7 +178,7 @@ def main():
     colors_bgr = [(0, 0, 255), (0, 255, 0), (255, 0, 0)]  # X=red, Y=green, Z=blue in BGR
 
     for t_track in range(T):
-        t_vid = t_track * args.subsample_factor
+        t_vid = t_track * subsample_factor
         if t_vid >= T_full:
             t_vid = T_full - 1
         frame = video_frames[t_vid].copy()
@@ -224,10 +215,10 @@ def main():
 
         overlay_frames.append(frame)
 
-    overlay_path = Path(args.overlay_output)
+    overlay_path = Path(overlay_output)
     overlay_path.parent.mkdir(parents=True, exist_ok=True)
     iio.imwrite(str(overlay_path), np.stack(overlay_frames),
-                fps=max(1, 30 // args.subsample_factor), codec="libx264", plugin="pyav")
+                fps=max(1, 30 // subsample_factor), codec="libx264", plugin="pyav")
     print(f"Saved overlay video -> {overlay_path}")
 
     # --- Visualization ---
@@ -280,7 +271,7 @@ def main():
     ax.legend()
     plt.tight_layout()
 
-    vis_path = Path(args.vis_output)
+    vis_path = Path(vis_output)
     vis_path.parent.mkdir(parents=True, exist_ok=True)
     plt.savefig(vis_path, dpi=150, bbox_inches="tight")
     print(f"Saved visualization -> {vis_path}")
@@ -296,6 +287,20 @@ def main():
         r = residuals[kf]
         t_vec = translations[kf]
         print(f"  frame {kf}: t=[{t_vec[0]:.4f}, {t_vec[1]:.4f}, {t_vec[2]:.4f}], residual={r*100:.2f}cm")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--calibrated", required=True, help="calibrated_result.npz")
+    ap.add_argument("--original", required=True, help="original (uncalibrated) result.npz for projection")
+    ap.add_argument("--gripper-mask", required=True, help="gripper mask .npz")
+    ap.add_argument("--video", required=True, help="original video.mp4 for overlay")
+    ap.add_argument("--output", required=True, help="output trajectory .npz")
+    ap.add_argument("--vis-output", required=True, help="output visualization .png")
+    ap.add_argument("--overlay-output", required=True, help="output overlay .mp4")
+    ap.add_argument("--subsample-factor", type=int, default=6, help="frames subsample factor used in tracking")
+    args = ap.parse_args()
+    run(**vars(args))
 
 
 if __name__ == "__main__":

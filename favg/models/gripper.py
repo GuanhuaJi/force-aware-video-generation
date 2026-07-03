@@ -1,11 +1,11 @@
-#!/usr/bin/env python3
-"""Detect grippers in an image using detectron2. Outputs JSON to stdout.
+"""Gripper detector worker (detectron2, runs in the `gripper_det` env).
 
-    python detect_gripper.py <image_path> [--conf-thresh 0.9]
+Hosted by favg.host:
+    detect(image_path, conf_thresh) -> {"boxes": [[x1,y1,x2,y2], ...], "scores": [...]}
+
+The Gripper_detector repo location comes from $GRIPPER_DETECTOR_DIR.
 """
 
-import argparse
-import json
 import os
 import sys
 from pathlib import Path
@@ -23,17 +23,10 @@ from detectron2.checkpoint import DetectionCheckpointer
 import detectron2.data.transforms as T
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("image_path")
-    ap.add_argument("--conf-thresh", type=float, default=0.9)
-    args = ap.parse_args()
-
+def load():
     cfg = get_cfg()
-    gripper_dir = GRIPPER_DETECTOR_DIR
-    cfg.merge_from_file(str(gripper_dir / "config" / "det_config.yaml"))
-    cfg.MODEL.WEIGHTS = str(gripper_dir / "ckpt" / "model_final.pth")
-    cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST = args.conf_thresh
+    cfg.merge_from_file(str(GRIPPER_DETECTOR_DIR / "config" / "det_config.yaml"))
+    cfg.MODEL.WEIGHTS = str(GRIPPER_DETECTOR_DIR / "ckpt" / "model_final.pth")
     cfg.MODEL.DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
     model = build_model(cfg)
@@ -43,8 +36,13 @@ def main():
     aug = T.ResizeShortestEdge(
         [cfg.INPUT.MIN_SIZE_TEST, cfg.INPUT.MIN_SIZE_TEST], cfg.INPUT.MAX_SIZE_TEST
     )
+    return {"cfg": cfg, "model": model, "aug": aug}
 
-    image_cv2 = cv2.imread(args.image_path)
+
+def detect(state, image_path, conf_thresh=0.9):
+    cfg, model, aug = state["cfg"], state["model"], state["aug"]
+
+    image_cv2 = cv2.imread(str(image_path))
     original_image = image_cv2[:, :, ::-1] if cfg.INPUT.FORMAT == "RGB" else image_cv2
     height, width = original_image.shape[:2]
     image = aug.get_transform(original_image).apply_image(original_image)
@@ -54,20 +52,11 @@ def main():
         predictions = model([{"image": image_tensor, "height": height, "width": width}])
 
     instances = predictions[0]["instances"]
-    boxes = instances.pred_boxes.tensor.cpu().numpy().tolist()
-    scores = instances.scores.cpu().numpy().tolist()
+    keep = instances.scores >= conf_thresh
+    return {
+        "boxes": instances.pred_boxes.tensor[keep].cpu().numpy().tolist(),
+        "scores": instances.scores[keep].cpu().numpy().tolist(),
+    }
 
-    print(json.dumps({"boxes": boxes, "scores": scores}))
 
-
-if __name__ == "__main__":
-    main()
-
-"""
-How to run:
-
-    conda activate gripper_det
-    python /workspace/force-aware-video-generation/detect_gripper.py /path/to/image.png
-
-Outputs JSON to stdout: {"boxes": [[x1,y1,x2,y2], ...], "scores": [0.98, ...]}
-"""
+HANDLERS = {"detect": detect}

@@ -24,26 +24,14 @@ import numpy as np
 from sklearn.linear_model import RANSACRegressor
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--result", required=True, help="TAPIP3D result .npz")
-    ap.add_argument("--depth-gt", required=True, help="ground truth depth .npy (original resolution)")
-    ap.add_argument("--output", required=True, help="output calibrated .npz")
-    ap.add_argument("--vis-output", required=True, help="output visualization .png")
-    ap.add_argument("--fx", type=float, default=897.8701171875)
-    ap.add_argument("--fy", type=float, default=898.3770141601562)
-    ap.add_argument("--cx", type=float, default=656.6795654296875)
-    ap.add_argument("--cy", type=float, default=374.52691650390625)
-    ap.add_argument("--max-depth", type=float, default=1.0, help="only fit within this depth range (meters)")
-    ap.add_argument("--vertical-tilt", action="store_true",
-                    help="fit offset as a linear function of pixel row v: "
-                         "d_gt = a*d_est + b0 + b1*v. Corrects the common monocular "
-                         "depth tilt where top-of-image is biased farther than bottom.")
-    args = ap.parse_args()
+def run(result, depth_gt, output, vis_output,
+        fx=897.8701171875, fy=898.3770141601562,
+        cx=656.6795654296875, cy=374.52691650390625,
+        max_depth=1.0, vertical_tilt=False):
 
     # --- Load data ---
-    data = dict(np.load(args.result))
-    depth_gt_orig = np.load(args.depth_gt)  # (H_orig, W_orig)
+    data = dict(np.load(result))
+    depth_gt_orig = np.load(depth_gt)  # (H_orig, W_orig)
     depths_est = data["depths"]  # (T, H_inf, W_inf)
     coords = data["coords"].copy()  # (T, N, 3)
 
@@ -64,8 +52,8 @@ def main():
     scale_w = (W_inf - 1) / (W_orig - 1)
     scale_h = (H_inf - 1) / (H_orig - 1)
     K_real = np.array([
-        [args.fx * scale_w, 0, args.cx * scale_w],
-        [0, args.fy * scale_h, args.cy * scale_h],
+        [fx * scale_w, 0, cx * scale_w],
+        [0, fy * scale_h, cy * scale_h],
         [0, 0, 1],
     ], dtype=np.float32)
     print(f"Real intrinsics (at inference res):\n{K_real}")
@@ -75,8 +63,8 @@ def main():
     d_gt_0 = depth_gt_resized  # (H_inf, W_inf)
 
     # Only use pixels where both are valid AND within max_depth
-    valid = (d_gt_0 > 0) & (d_est_0 > 0) & (d_gt_0 <= args.max_depth)
-    print(f"Fitting within {args.max_depth}m: {valid.sum()} pixels ({valid.sum()/valid.size*100:.1f}%)")
+    valid = (d_gt_0 > 0) & (d_est_0 > 0) & (d_gt_0 <= max_depth)
+    print(f"Fitting within {max_depth}m: {valid.sum()} pixels ({valid.sum()/valid.size*100:.1f}%)")
 
     d_est_valid = d_est_0[valid].flatten()
     d_gt_valid = d_gt_0[valid].flatten()
@@ -93,7 +81,7 @@ def main():
         max_trials=1000,
         random_state=42,
     )
-    if args.vertical_tilt:
+    if vertical_tilt:
         # Model: d_gt = a * d_est + b0 + b1 * v
         v_valid = vs_grid[valid].flatten()
         X = np.stack([d_est_valid, v_valid], axis=1)  # (N, 2)
@@ -116,7 +104,7 @@ def main():
         print(f"Calibration (RANSAC): scale={scale:.6f}, offset={offset:.6f}, inlier={inlier_ratio:.1%}")
 
     # --- Apply calibration to all depths ---
-    if args.vertical_tilt:
+    if vertical_tilt:
         # depth_cal[t, v, u] = a * depth_est[t, v, u] + b0 + b1 * v
         depths_cal = scale * depths_est + offset + b1 * vs_grid[None, :, :]
     else:
@@ -138,7 +126,7 @@ def main():
     #   coord_new = coord_old * depth_new / z
     depth_per_point = coords[:, :, 2:3]  # (T, N, 1)
     safe_depth = np.where(np.abs(depth_per_point) > 1e-6, depth_per_point, 1e-6)
-    if args.vertical_tilt:
+    if vertical_tilt:
         cy_inf = float(K_real[1, 2])
         fy_inf = float(K_real[1, 1])
         v_per_point = cy_inf + fy_inf * coords[:, :, 1:2] / safe_depth  # (T, N, 1)
@@ -162,7 +150,7 @@ def main():
     # calibration = [scale, offset, b1]; b1==0 means plain 2-parameter fit.
     data["calibration"] = np.array([scale, offset, b1], dtype=np.float32)
 
-    output_path = Path(args.output)
+    output_path = Path(output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(output_path, **data)
     print(f"Saved calibrated result -> {output_path}")
@@ -176,13 +164,13 @@ def main():
     fig.patch.set_facecolor("white")
 
     vmin_d = 0
-    vmax_d = args.max_depth
+    vmax_d = max_depth
 
     # Top left: GT depth (within range only)
     cmap_depth = plt.cm.viridis.copy()
     cmap_depth.set_bad("white")
     im0 = axes[0, 0].imshow(d_gt_vis, cmap=cmap_depth, vmin=vmin_d, vmax=vmax_d)
-    axes[0, 0].set_title(f"Ground Truth Depth (<{args.max_depth}m)")
+    axes[0, 0].set_title(f"Ground Truth Depth (<{max_depth}m)")
     plt.colorbar(im0, ax=axes[0, 0], fraction=0.046, label="meters")
 
     # Top right: Calibrated estimated depth (within range only)
@@ -209,19 +197,19 @@ def main():
                         label=f"mean={np.mean(abs_err)*100:.1f}cm")
     axes[1, 1].set_xlabel("Absolute Error (cm)")
     axes[1, 1].set_ylabel("Pixel Count")
-    axes[1, 1].set_title(f"Error Distribution (<{args.max_depth}m)")
+    axes[1, 1].set_title(f"Error Distribution (<{max_depth}m)")
     axes[1, 1].legend()
 
-    if args.vertical_tilt:
-        title = (f"Depth Calibration with vertical tilt (<{args.max_depth}m): "
+    if vertical_tilt:
+        title = (f"Depth Calibration with vertical tilt (<{max_depth}m): "
                  f"a={scale:.4f}, b0={offset:.4f}m, b1={b1*1000:.3f}mm/pixel")
     else:
-        title = (f"Depth Calibration (fit within {args.max_depth}m): "
+        title = (f"Depth Calibration (fit within {max_depth}m): "
                  f"scale={scale:.4f}, offset={offset:.4f}m")
     plt.suptitle(title, fontsize=14)
     plt.tight_layout()
 
-    vis_path = Path(args.vis_output)
+    vis_path = Path(vis_output)
     vis_path.parent.mkdir(parents=True, exist_ok=True)
     plt.savefig(vis_path, dpi=150, bbox_inches="tight")
     print(f"Saved visualization -> {vis_path}")
@@ -229,16 +217,35 @@ def main():
     # Print summary stats
     print(f"\n--- Calibration Summary ---")
     print(f"  method:       RANSAC (2cm inlier threshold)"
-          f"{' + vertical tilt' if args.vertical_tilt else ''}")
+          f"{' + vertical tilt' if vertical_tilt else ''}")
     print(f"  scale (a):    {scale:.6f}")
     print(f"  offset (b0):  {offset:.6f} m")
-    if args.vertical_tilt:
+    if vertical_tilt:
         print(f"  tilt   (b1):  {b1:.6f} m/pixel "
               f"(= {b1 * 1000:.3f} mm per pixel down)")
     print(f"  inlier ratio: {inlier_ratio:.1%}")
     print(f"  median error: {np.median(abs_err)*100:.2f} cm")
     print(f"  mean error:   {np.mean(abs_err)*100:.2f} cm")
     print(f"  90th pct:     {np.percentile(abs_err, 90)*100:.2f} cm")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--result", required=True, help="TAPIP3D result .npz")
+    ap.add_argument("--depth-gt", required=True, help="ground truth depth .npy (original resolution)")
+    ap.add_argument("--output", required=True, help="output calibrated .npz")
+    ap.add_argument("--vis-output", required=True, help="output visualization .png")
+    ap.add_argument("--fx", type=float, default=897.8701171875)
+    ap.add_argument("--fy", type=float, default=898.3770141601562)
+    ap.add_argument("--cx", type=float, default=656.6795654296875)
+    ap.add_argument("--cy", type=float, default=374.52691650390625)
+    ap.add_argument("--max-depth", type=float, default=1.0, help="only fit within this depth range (meters)")
+    ap.add_argument("--vertical-tilt", action="store_true",
+                    help="fit offset as a linear function of pixel row v: "
+                         "d_gt = a*d_est + b0 + b1*v. Corrects the common monocular "
+                         "depth tilt where top-of-image is biased farther than bottom.")
+    args = ap.parse_args()
+    run(**vars(args))
 
 
 if __name__ == "__main__":

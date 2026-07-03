@@ -57,18 +57,11 @@ def compute_lufs_per_frame(audio, sr, fps, gate_threshold=-70):
     return np.array(lufs_values)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--video", required=True)
-    ap.add_argument("--output", required=True, help="output .npz")
-    ap.add_argument("--plot", required=True, help="output .png")
-    ap.add_argument("--fps", type=float, default=30.0)
-    ap.add_argument("--subsample-factor", type=int, default=1, help="analyze every Nth frame")
-    args = ap.parse_args()
+def run(video, output, plot, fps=30.0, subsample_factor=1):
 
     # Extract audio using PyAV
-    print(f"extracting audio from {args.video} ...")
-    container = av.open(args.video)
+    print(f"extracting audio from {video} ...")
+    container = av.open(video)
     audio_stream = container.streams.audio[0]
     sr = audio_stream.rate
 
@@ -87,20 +80,20 @@ def main():
 
     # Compute LUFS per frame
     print("computing LUFS per frame ...")
-    lufs = compute_lufs_per_frame(audio, sr, args.fps)
+    lufs = compute_lufs_per_frame(audio, sr, fps)
 
     # Linearize: -70 LUFS = 1.0, every +10 LUFS doubles the value
     # linear = 2^((lufs - (-70)) / 10) = 2^((lufs + 70) / 10)
     linear = np.power(2.0, (lufs + 70.0) / 10.0)
 
     # Save both
-    output_path = Path(args.output)
+    output_path = Path(output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(output_path, lufs=lufs, linear=linear, fps=args.fps,
-             subsample_factor=args.subsample_factor)
+    np.savez(output_path, lufs=lufs, linear=linear, fps=fps,
+             subsample_factor=subsample_factor)
     print(f"saved -> {output_path}")
 
-    time_axis = np.arange(len(lufs)) / args.fps
+    time_axis = np.arange(len(lufs)) / fps
 
     # Plot: two subplots
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(14, 7), sharex=True)
@@ -124,7 +117,7 @@ def main():
 
     plt.tight_layout()
 
-    plot_path = Path(args.plot)
+    plot_path = Path(plot)
     plot_path.parent.mkdir(parents=True, exist_ok=True)
     plt.savefig(plot_path, dpi=150, bbox_inches="tight")
     print(f"saved plot -> {plot_path}")
@@ -138,6 +131,17 @@ def main():
         print(f"  mean LUFS (non-silent): {lufs[lufs > -70].mean():.1f}")
         print(f"  mean linear (non-silent): {linear[lufs > -70].mean():.2f}")
 
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--video", required=True)
+    ap.add_argument("--output", required=True, help="output .npz")
+    ap.add_argument("--plot", required=True, help="output .png")
+    ap.add_argument("--fps", type=float, default=30.0)
+    ap.add_argument("--subsample-factor", type=int, default=1, help="analyze every Nth frame")
+    args = ap.parse_args()
+    run(**vars(args))
 
 
 if __name__ == "__main__":

@@ -112,19 +112,28 @@ def draw_axes(img, origin, rot, scale, thickness=2):
     cv2.line(img, o, tuple(pts2d[3]), (255, 0, 0), thickness, cv2.LINE_AA)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("image")
-    args = ap.parse_args()
+_detector = None
 
-    image_path = Path(args.image)
+
+def get_detector():
+    """Module-level singleton: reused across captures in batch mode, and
+    avoids pupil_apriltags' known destructor segfault on locals."""
+    global _detector
+    if _detector is None:
+        _detector = Detector(families=FAMILY, quad_decimate=1.0, quad_sigma=0.0,
+                             refine_edges=1, decode_sharpening=0.25)
+    return _detector
+
+
+def run(image, output_json=None):
+
+    image_path = Path(image)
     img = cv2.imread(str(image_path))
     if img is None:
         raise FileNotFoundError(image_path)
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-    detector = Detector(families=FAMILY, quad_decimate=1.0, quad_sigma=0.0,
-                        refine_edges=1, decode_sharpening=0.25)
+    detector = get_detector()
     detections = detector.detect(gray, estimate_tag_pose=True,
                                  camera_params=(FX, FY, CX, CY), tag_size=TAG_SIZE)
     detected_ids = sorted(d.tag_id for d in detections)
@@ -155,14 +164,28 @@ def main():
     draw_axes(vis, board_center, board_r_display, TAG_SIZE * 0.6, 3)
     draw_axes(vis, robot_center, robot_r, TAG_SIZE * 0.75, 3)
 
+    result_json = json.dumps({"T_robot_camera": T_robot_camera.tolist()}, indent=2)
+
     out_json = image_path.with_name(f"{image_path.stem}_T_robot_camera.json")
     out_overlay = image_path.with_name(f"{image_path.stem}_overlay.png")
-    out_json.write_text(json.dumps({"T_robot_camera": T_robot_camera.tolist()}, indent=2))
+    out_json.write_text(result_json)
     cv2.imwrite(str(out_overlay), vis)
+    if output_json:
+        Path(output_json).write_text(result_json)
 
-    print(json.dumps({"T_robot_camera": T_robot_camera.tolist()}, indent=2))
+    print(result_json)
     print(f"JSON: {out_json}")
     print(f"Overlay: {out_overlay}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("image")
+    ap.add_argument("--output-json", default=None,
+                    help="also write {'T_robot_camera': ...} to this path "
+                         "(the pipeline's result contract)")
+    args = ap.parse_args()
+    run(**vars(args))
 
 
 if __name__ == "__main__":

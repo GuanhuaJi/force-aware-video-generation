@@ -39,39 +39,28 @@ def back_project(mask, depth, K):
     return points, pixels
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--calibrated", required=True, help="calibrated_result.npz")
-    ap.add_argument("--mask-a", required=True, help="object A mask .npz")
-    ap.add_argument("--mask-b", required=True, help="object B mask .npz")
-    ap.add_argument("--video", required=True, help="original video.mp4")
-    ap.add_argument("--output", required=True, help="output contact .npz")
-    ap.add_argument("--overlay-output", required=True, help="output overlay .mp4")
-    ap.add_argument("--subsample-factor", type=int, default=6)
-    ap.add_argument("--dilate-px", type=int, default=10, help="2D mask dilation in pixels")
-    ap.add_argument("--contact-dist", type=float, default=0.003, help="contact threshold (m)")
-    ap.add_argument("--normal-dist", type=float, default=0.01, help="normal computation threshold (m)")
-    ap.add_argument("--min-pairs", type=int, default=30, help="min pairs for contact")
-    args = ap.parse_args()
+def run(calibrated, mask_a, mask_b, video, output, overlay_output,
+        subsample_factor=6, dilate_px=10, contact_dist=0.003,
+        normal_dist=0.01, min_pairs=30):
 
     # --- Load data ---
-    data = np.load(args.calibrated)
+    data = np.load(calibrated)
     depths = data["depths"]  # (T, H_inf, W_inf)
     intrinsics = data["intrinsics"]  # (T, 3, 3)
     T, H_inf, W_inf = depths.shape
 
-    mask_a_full = np.load(args.mask_a)["mask"]  # (N_frames, 1, H_orig, W_orig)
-    mask_b_full = np.load(args.mask_b)["mask"]
+    mask_a_full = np.load(mask_a)["mask"]  # (N_frames, 1, H_orig, W_orig)
+    mask_b_full = np.load(mask_b)["mask"]
     H_orig, W_orig = mask_a_full.shape[2], mask_a_full.shape[3]
 
-    video_frames = iio.imread(args.video, plugin="pyav")  # (T_full, H, W, 3)
+    video_frames = iio.imread(video, plugin="pyav")  # (T_full, H, W, 3)
     T_full = len(video_frames)
 
     print(f"Tracking frames: {T}, video frames: {T_full}, inference res: {H_inf}x{W_inf}")
     print(f"Masks: A={mask_a_full.shape}, B={mask_b_full.shape}")
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
-                                        (2 * args.dilate_px + 1, 2 * args.dilate_px + 1))
+                                        (2 * dilate_px + 1, 2 * dilate_px + 1))
 
     # Scale for projecting from inference res to video res
     scale_w = (W_orig - 1) / (W_inf - 1)
@@ -86,7 +75,7 @@ def main():
     contact_centers_2d = np.zeros((T, 2), dtype=int)  # in video resolution
 
     for t in range(T):
-        t_vid = t * args.subsample_factor
+        t_vid = t * subsample_factor
         if t_vid >= mask_a_full.shape[0]:
             t_vid = mask_a_full.shape[0] - 1
 
@@ -122,20 +111,20 @@ def main():
         dists, idxs = tree_b.query(pts_a)
 
         # Contact detection: pairs < contact_dist
-        close = dists < args.contact_dist
+        close = dists < contact_dist
         n_close = close.sum()
         contact_pair_counts[t] = n_close
         if n_close > 0:
             contact_mean_distances[t] = dists[close].mean()
 
-        if n_close < args.min_pairs:
+        if n_close < min_pairs:
             continue
 
         # Contact confirmed
         contact_flags[t] = True
 
         # Compute normal from pairs < normal_dist
-        normal_mask = dists < args.normal_dist
+        normal_mask = dists < normal_dist
         if normal_mask.sum() == 0:
             normal_mask = close  # fallback
 
@@ -156,14 +145,14 @@ def main():
         py_inf = int(c3d[1] / c3d[2] * fy + cy)
         contact_centers_2d[t] = [int(px_inf * scale_w), int(py_inf * scale_h)]
 
-        print(f"  frame {t}: CONTACT, {n_close} pairs < {args.contact_dist*1000:.0f}mm, "
+        print(f"  frame {t}: CONTACT, {n_close} pairs < {contact_dist*1000:.0f}mm, "
               f"normal=[{normal[0]:.3f}, {normal[1]:.3f}, {normal[2]:.3f}]")
 
     n_contact = contact_flags.sum()
     print(f"\nContact detected in {n_contact}/{T} frames")
 
     # --- Save results ---
-    output_path = Path(args.output)
+    output_path = Path(output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(
         output_path,
@@ -181,7 +170,7 @@ def main():
     overlay_frames = []
 
     for t in range(T):
-        t_vid = t * args.subsample_factor
+        t_vid = t * subsample_factor
         if t_vid >= T_full:
             t_vid = T_full - 1
         frame = video_frames[t_vid].copy()
@@ -211,11 +200,28 @@ def main():
 
         overlay_frames.append(frame)
 
-    overlay_path = Path(args.overlay_output)
+    overlay_path = Path(overlay_output)
     overlay_path.parent.mkdir(parents=True, exist_ok=True)
     iio.imwrite(str(overlay_path), np.stack(overlay_frames),
-                fps=max(1, 30 // args.subsample_factor), codec="libx264", plugin="pyav")
+                fps=max(1, 30 // subsample_factor), codec="libx264", plugin="pyav")
     print(f"Saved overlay video -> {overlay_path}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--calibrated", required=True, help="calibrated_result.npz")
+    ap.add_argument("--mask-a", required=True, help="object A mask .npz")
+    ap.add_argument("--mask-b", required=True, help="object B mask .npz")
+    ap.add_argument("--video", required=True, help="original video.mp4")
+    ap.add_argument("--output", required=True, help="output contact .npz")
+    ap.add_argument("--overlay-output", required=True, help="output overlay .mp4")
+    ap.add_argument("--subsample-factor", type=int, default=6)
+    ap.add_argument("--dilate-px", type=int, default=10, help="2D mask dilation in pixels")
+    ap.add_argument("--contact-dist", type=float, default=0.003, help="contact threshold (m)")
+    ap.add_argument("--normal-dist", type=float, default=0.01, help="normal computation threshold (m)")
+    ap.add_argument("--min-pairs", type=int, default=30, help="min pairs for contact")
+    args = ap.parse_args()
+    run(**vars(args))
 
 
 if __name__ == "__main__":
