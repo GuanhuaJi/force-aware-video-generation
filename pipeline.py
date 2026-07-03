@@ -365,6 +365,11 @@ def main():
                     default="union",
                     help="which SAM2 mask to use for visual prompting in sam-audio. "
                          "'union' = object_a ∪ object_b ∪ gripper (default).")
+    ap.add_argument("--skip-sam-audio", action="store_true",
+                    help="skip SAM-Audio separation (step 11; no server on :8766 "
+                         "needed). Loudness (step 12) is then computed on the "
+                         "original video audio track instead of the separated "
+                         "target, and the final PKL is still produced.")
     ap.add_argument("--vertical-tilt", action="store_true",
                     help="pass --vertical-tilt to calibrate_depth (fits a "
                          "v-linear offset so top-biased-far / bottom-biased-near "
@@ -656,7 +661,12 @@ def main():
     sam_audio_description = args.sam_audio_description or \
         f"the sound of {args.object_a} and {args.object_b}"
     union_mask_path = str(masks_dir / "sam_audio_union.npz")
-    if start <= STEPS.index("sam_audio"):
+    if args.skip_sam_audio:
+        log("step 11: skipped (--skip-sam-audio); loudness will use the "
+            "original video audio track")
+        sam_audio_target = ""
+        sam_audio_residual = ""
+    elif start <= STEPS.index("sam_audio"):
         audio_dir.mkdir(exist_ok=True)
 
         # sam-audio is assumed to be kept running externally on :8766.
@@ -710,17 +720,19 @@ def main():
         log("step 11: skipped (sam_audio)")
     timings["sam_audio"] = time.time() - t0
 
-    # --- Step 12: Loudness analysis on SAM-Audio target ---
+    # --- Step 12: Loudness analysis (SAM-Audio target, or original audio) ---
     t0 = time.time()
     loudness_path = str(audio_dir / "loudness.npz")
     loudness_plot = str(overlays_dir / "loudness.png")
+    loudness_source = sam_audio_target or video_path
     if start <= STEPS.index("loudness"):
         audio_dir.mkdir(exist_ok=True)
-        log("step 12: loudness analysis on SAM-Audio target")
+        log("step 12: loudness analysis on "
+            + ("SAM-Audio target" if sam_audio_target else "original video audio"))
         # analyze_loudness.py takes --video but PyAV accepts .wav via the same path.
         cmd = [
             "python", str(REPO_DIR / "analyze_loudness.py"),
-            "--video", sam_audio_target,
+            "--video", loudness_source,
             "--output", loudness_path,
             "--plot", loudness_plot,
         ]
@@ -860,7 +872,7 @@ def main():
         "contact": {"path": contact_path},
         "sam_audio": {"target": sam_audio_target, "residual": sam_audio_residual,
                       "description": sam_audio_description, "mask_choice": args.sam_audio_mask},
-        "loudness": {"path": loudness_path, "plot": loudness_plot, "source": sam_audio_target},
+        "loudness": {"path": loudness_path, "plot": loudness_plot, "source": loudness_source},
         "pipeline_pkl": pkl_path,
         "timings": {k: round(v, 1) for k, v in timings.items()},
         "total_time": round(total, 1),

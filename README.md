@@ -77,7 +77,7 @@ Useful path variables:
 | `sam2` | `sam2_server.py` (:8767) | |
 | `gripper_det` | `detect_gripper.py` (subprocess) | |
 | `tapip3d` | `run_tapip3d.py` (subprocess) | |
-| `sam-audio` | `sam_audio_server.py` (:8766) | optional — only needed for steps 11–13 |
+| `sam-audio` | `sam_audio_server.py` (:8766) | optional — only for step 11; skip with `--skip-sam-audio` |
 
 ### GPU / CUDA note (Blackwell, RTX PRO 6000 etc.)
 
@@ -196,7 +196,7 @@ cd "$TAPIP3D_DIR/third_party/megasam/base"  && python setup.py install && cd -
 > `thirdparty/lietorch/`, and `extras/`) before building. `.device().type()` calls are
 > fine and must be left alone.
 
-`sam-audio` (optional, only for steps 11–13):
+`sam-audio` (optional, only for step 11 — not needed with `--skip-sam-audio`):
 
 ```bash
 conda create -n sam-audio python=3.10
@@ -225,23 +225,23 @@ before running the pipeline. `Ctrl+C` cleanly terminates all children.
 > ENVS_ROOT=$HOME/miniconda3/envs bash start_servers.sh
 > ```
 
-SAM-Audio (:8766) is **not** started by this script. If you are running steps 11–13, start
-it manually in a separate terminal first (see below); otherwise the pipeline will abort at
-step 11.
+SAM-Audio (:8766) is **not** started by this script. If you want the SAM-Audio separation
+step, start it manually in a separate terminal first (see below); otherwise run the
+pipeline with `--skip-sam-audio`, or it will abort at step 11.
 
 ### SAM-Audio (step 11, optional)
 
-Steps 11–13 (SAM-Audio separation → loudness → final PKL) require the SAM-Audio server
-running on `:8766`. Start it manually before running the pipeline:
+SAM-Audio separation (step 11) requires the SAM-Audio server running on `:8766`. Start it
+manually before running the pipeline:
 
 ```bash
 conda run -n sam-audio python sam_audio_server.py
 ```
 
-If you do not need audio loudness, there is currently no built-in flag to skip it — the
-pipeline runs steps 1–10 (gripper trajectory, contact, base-frame transform) and then
-fails at step 11 if `:8766` is not reachable. The geometry outputs from steps 1–10 are
-still written to the capture folder.
+Don't need the separated audio? Pass `--skip-sam-audio` — step 11 is skipped entirely (no
+server, no `sam-audio` env needed), loudness (step 12) is computed on the original video's
+audio track instead of the separated target, and the final PKL is still produced. Without
+the flag, the pipeline fails at step 11 if `:8766` is not reachable.
 
 ### 2. Run pipeline
 
@@ -279,6 +279,7 @@ Skipped steps load results from the previous `pipeline_result.json`.
 | `--vertical-tilt` | off | Fit depth offset as a linear function of pixel row to cancel the top-biased-far / bottom-biased-near tilt in monocular depth |
 | `--sam-audio-description` | `"the sound of {object_a} and {object_b}"` | Text prompt for SAM-Audio separation |
 | `--sam-audio-mask` | `union` | Which SAM2 mask guides SAM-Audio: `none`, `object_a`, `object_b`, `gripper`, or `union` (object_a ∪ object_b ∪ gripper) |
+| `--skip-sam-audio` | off | Skip SAM-Audio separation (step 11, no `:8766` server needed); loudness (step 12) is computed on the original video audio track and the final PKL is still produced |
 
 ## Outputs
 
