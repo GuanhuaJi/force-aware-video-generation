@@ -125,6 +125,38 @@ def get_detector():
     return _detector
 
 
+def detect_robust(gray):
+    """Detect tags, escalating preprocessing when the plain image fails.
+
+    Small/overexposed boards often detect 0 tags at native resolution; cubic
+    upscaling + CLAHE recovers them. Pose is estimated on the processed image
+    with intrinsics scaled by the same factor, which is equivalent under the
+    pinhole model, so pose_t/pose_R stay metric. Returns (detections, scale).
+    """
+    detector = get_detector()
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+    attempts = [(1, False), (1, True), (2, True), (4, True)]
+    best = ([], 1)
+    for scale, use_clahe in attempts:
+        g = gray if scale == 1 else cv2.resize(
+            gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        if use_clahe:
+            g = clahe.apply(g)
+        dets = detector.detect(
+            g, estimate_tag_pose=True,
+            camera_params=(FX * scale, FY * scale, CX * scale, CY * scale),
+            tag_size=TAG_SIZE)
+        known = [d for d in dets if d.tag_id in TAG_LAYOUT]
+        print(f"  attempt scale={scale} clahe={use_clahe}: "
+              f"{len(dets)} tag(s) ids={sorted(d.tag_id for d in dets)}",
+              file=sys.stderr, flush=True)
+        if len(known) > len(best[0]):
+            best = (dets, scale)
+        if len(known) >= 3:
+            return dets, scale
+    return best
+
+
 def run(image, output_json=None):
 
     image_path = Path(image)
@@ -133,9 +165,7 @@ def run(image, output_json=None):
         raise FileNotFoundError(image_path)
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-    detector = get_detector()
-    detections = detector.detect(gray, estimate_tag_pose=True,
-                                 camera_params=(FX, FY, CX, CY), tag_size=TAG_SIZE)
+    detections, det_scale = detect_robust(gray)
     detected_ids = sorted(d.tag_id for d in detections)
     # To stderr so we don't pollute the JSON-on-stdout contract that
     # pipeline.py's wrapper relies on.
@@ -158,7 +188,8 @@ def run(image, output_json=None):
 
     vis = img.copy()
     for d in detections:
-        cv2.polylines(vis, [np.asarray(d.corners, dtype=np.int32)], True, (0, 255, 0), 2)
+        corners = np.asarray(d.corners) / det_scale  # back to native-res coords
+        cv2.polylines(vis, [corners.astype(np.int32)], True, (0, 255, 0), 2)
         draw_axes(vis, np.asarray(d.pose_t).reshape(3),
                   tag_to_display(np.asarray(d.pose_R)), TAG_SIZE * 0.5)
     draw_axes(vis, board_center, board_r_display, TAG_SIZE * 0.6, 3)

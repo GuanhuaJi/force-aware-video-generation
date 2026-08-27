@@ -19,54 +19,84 @@ from torchcodec.decoders import VideoDecoder
 from sam_audio import SAMAudio, SAMAudioProcessor
 
 CHECKPOINT = os.environ.get("SAM_AUDIO_MODEL", "facebook/sam-audio-large")
+# "bfloat16" halves VRAM (~29GB -> ~17GB) at a small quality cost — useful
+# when the GPU is shared with a training job.
+DTYPE = os.environ.get("SAM_AUDIO_DTYPE", "")
 
 
 def load():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     t0 = time.time()
-    print(f"loading model from {CHECKPOINT} ...", flush=True)
-    model = SAMAudio.from_pretrained(CHECKPOINT).to(device).eval()
+    print(f"loading model from {CHECKPOINT} (dtype={DTYPE or 'float32'}) ...",
+          flush=True)
+    model = SAMAudio.from_pretrained(CHECKPOINT)
+    dtype = None
+    if DTYPE == "bfloat16":
+        dtype = torch.bfloat16
+        model = model.to(dtype)
+    model = model.to(device).eval()
     processor = SAMAudioProcessor.from_pretrained(CHECKPOINT)
     print(f"loaded in {time.time() - t0:.1f}s, device: {device}", flush=True)
-    return {"model": model, "processor": processor, "device": device}
+    return {"model": model, "processor": processor, "device": device,
+            "dtype": dtype}
 
 
-def separate(state, video_path, description, target_path, residual_path, mask_path=""):
+def separate(state, video_path, description, target_path, residual_path,
+             mask_path="", anchors=None, predict_spans=False,
+             reranking_candidates=1):
+    """anchors: [["+", start_sec, end_sec], ...] span prompts ("-" = negative).
+    predict_spans / reranking_candidates: quality knobs (slower, better)."""
     model, processor, device = state["model"], state["processor"], state["device"]
     print(f"request: video={video_path}, mask={mask_path or '(none)'}, "
-          f"desc='{description}'", flush=True)
+          f"desc='{description}', anchors={anchors}, "
+          f"spans={predict_spans}, candidates={reranking_candidates}", flush=True)
     t0 = time.time()
 
-    decoder = VideoDecoder(str(video_path))
-    frames = decoder[:]
-
+    kwargs = {}
+    if anchors:
+        kwargs["anchors"] = [[tuple(a) for a in anchors]]
     if mask_path:
         # Visual prompting: load the mask and apply it
         mask_path = str(mask_path)
+        decoder = VideoDecoder(str(video_path))
+        frames = decoder[:]
         if mask_path.endswith(".npz"):
             mask = torch.from_numpy(np.load(mask_path)["mask"])
         else:
             mask = torch.from_numpy(np.load(mask_path))
-        masked_videos = processor.mask_videos([frames], [mask])
-        inputs = processor(
-            audios=[str(video_path)],
-            descriptions=[description or ""],
-            masked_videos=masked_videos,
-        ).to(device)
-    else:
-        # Text-only prompting
-        inputs = processor(
-            audios=[str(video_path)],
-            descriptions=[description or ""],
-        ).to(device)
+        kwargs["masked_videos"] = processor.mask_videos([frames], [mask])
 
-    with torch.inference_mode():
-        result = model.separate(inputs)
+    inputs = processor(
+        audios=[str(video_path)],
+        descriptions=[description or ""],
+        **kwargs,
+    ).to(device)
+    if state["dtype"] is not None:
+        for attr in ("audios", "masked_video"):
+            v = getattr(inputs, attr, None)
+            if torch.is_tensor(v) and v.is_floating_point():
+                setattr(inputs, attr, v.to(state["dtype"]))
+            elif isinstance(v, list):
+                setattr(inputs, attr, [
+                    t.to(state["dtype"])
+                    if torch.is_tensor(t) and t.is_floating_point() else t
+                    for t in v])
+
+    import contextlib
+    # autocast bridges any remaining fp32 activations (vision transforms,
+    # rankers) against bf16 weights when running reduced-precision.
+    amp = (torch.autocast("cuda", dtype=state["dtype"])
+           if state["dtype"] is not None else contextlib.nullcontext())
+    with torch.inference_mode(), amp:
+        result = model.separate(inputs, predict_spans=predict_spans,
+                                reranking_candidates=reranking_candidates)
 
     sample_rate = processor.audio_sampling_rate
     Path(target_path).parent.mkdir(parents=True, exist_ok=True)
-    torchaudio.save(str(target_path), result.target[0].cpu().unsqueeze(0), sample_rate)
-    torchaudio.save(str(residual_path), result.residual[0].cpu().unsqueeze(0), sample_rate)
+    torchaudio.save(str(target_path),
+                    result.target[0].float().cpu().unsqueeze(0), sample_rate)
+    torchaudio.save(str(residual_path),
+                    result.residual[0].float().cpu().unsqueeze(0), sample_rate)
     print(f"saved: {target_path}, {residual_path} (total {time.time() - t0:.1f}s)",
           flush=True)
 
